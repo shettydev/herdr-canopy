@@ -1,0 +1,875 @@
+// Workspace board: every Herdr tab is a card in a status column (Orca-style kanban).
+//
+// - Drag a card to another column or another place in its column. While dragging, a lifted copy
+//   follows the pointer, the original stays as a dashed placeholder, the column under the pointer
+//   lights up in its status color and a line shows exactly where the card will land.
+//   Esc cancels a drag; releasing outside any column cancels too.
+// - Drop on the Pinned strip to pin a card without changing its status.
+// - Double-click a card's name, use its pencil, or right-click > Rename to give it
+//   a board-only name. That name lives only in the board's state (shared "board"); the space, tab
+//   and pane names are never touched. An empty name goes back to the tab's own name.
+// - Gear: rename, recolor, re-icon, reorder, add and delete statuses, and choose where new
+//   workspaces land. Filter: show all, only spaces with agents, or only ones that need you.
+//
+// State (shared "board", persisted by Herdr):
+//   { statuses: [{id, name, icon, color}], landing, filter, hideEmpty,
+//     cards: { [tabId]: { status, alias?, pinned? } }, order: { [statusId]: [tabId] } }
+
+import { View, div, svg, image } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import { spaces, panes, agents, theme, run, props, closeOverlay, openOverlay, shared, setShared, settings, checking } from "herdr";
+
+const KEY = "board";
+const MAX_STATUSES = 12;
+const ic = (n) => `mods/board/icons/${n}.svg`;
+const ICONS = ["circle", "circle-dashed", "circle-half", "circle-alert", "circle-dot", "circle-check", "circle-check-filled", "circle-x"];
+const COLORS = ["#8b949e", "#e3b341", "#6ca4f8", "#56d364", "#db61a2", "#f78166", "#a371f7", "#39c5cf", "#c9a26d"];
+const DEFAULT_STATUSES = [
+  { id: "todo", name: "Todo", icon: "circle", color: "#8b949e" },
+  { id: "progress", name: "In progress", icon: "circle-alert", color: "#e3b341" },
+  { id: "review", name: "In review", icon: "circle-check", color: "#56d364" },
+  { id: "done", name: "Done", icon: "circle-check-filled", color: "#c9a26d" },
+];
+// Same avatar colors as the Spaces sidebar.
+const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
+const RANK = { blocked: 0, done: 1, working: 2, idle: 3 };
+const DRAG_START_PX = 5;
+
+// ---------- state ----------
+
+export function loadBoard(raw) {
+  const b = raw && typeof raw === "object" ? raw : {};
+  const statuses = Array.isArray(b.statuses) && b.statuses.length
+    ? b.statuses.filter((s) => s && s.id).map((s) => ({ id: String(s.id), name: String(s.name ?? ""), icon: ICONS.includes(s.icon) ? s.icon : "circle", color: s.color || COLORS[0] }))
+    : DEFAULT_STATUSES.map((s) => ({ ...s }));
+  const ids = new Set(statuses.map((s) => s.id));
+  return {
+    statuses,
+    landing: ids.has(b.landing) ? b.landing : (ids.has("progress") ? "progress" : statuses[0].id),
+    filter: ["all", "agents", "attention"].includes(b.filter) ? b.filter : "all",
+    hideEmpty: Boolean(b.hideEmpty),
+    cards: b.cards && typeof b.cards === "object" ? b.cards : {},
+    order: b.order && typeof b.order === "object" ? b.order : {},
+  };
+}
+
+export function statusOf(b, id) {
+  const s = b.cards[id]?.status;
+  return b.statuses.some((x) => x.id === s) ? s : b.landing;
+}
+
+// Full (unfiltered) column order: saved order first, then cards it doesn't know, by space order.
+export function columnIds(b, list, status) {
+  const ord = b.order[status] ?? [];
+  const pos = new Map(ord.map((id, i) => [id, i]));
+  return list.filter((sp) => statusOf(b, sp.id) === status)
+    .map((sp, i) => ({ id: sp.id, k: pos.has(sp.id) ? pos.get(sp.id) : 1e6 + i }))
+    .sort((a, c) => a.k - c.k).map((x) => x.id);
+}
+
+// Moves `id` into `status`, before `beforeId` (null: at the end). Pure: returns the new board.
+export function moveCard(b, list, id, status, beforeId) {
+  const next = JSON.parse(JSON.stringify(b));
+  const from = statusOf(next, id);
+  const full = columnIds(next, list, status).filter((x) => x !== id);
+  const at = beforeId ? full.indexOf(beforeId) : -1;
+  full.splice(at < 0 ? full.length : at, 0, id);
+  next.cards[id] = { ...(next.cards[id] ?? {}), status };
+  next.order[status] = full;
+  if (from !== status) next.order[from] = columnIds(next, list, from).filter((x) => x !== id);
+  return next;
+}
+
+// ---------- small helpers ----------
+
+// Board surfaces stay solid even when the layout makes theme colors see-through.
+function solid(c, fallback) {
+  if (typeof c !== "string" || !c.startsWith("#")) return fallback;
+  if (c.length === 9) return parseInt(c.slice(7), 16) >= 0xf0 ? c : c.slice(0, 7);
+  return c;
+}
+const EMOJI = /^(?:\p{Extended_Pictographic}\uFE0F?(?:\u200D\p{Extended_Pictographic}\uFE0F?)*)/u;
+function initial(name) { return EMOJI.exec(name)?.[0] ?? ([...String(name)][0]?.toUpperCase() ?? "?"); }
+function ago(ms) {
+  if (!ms) return "";
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 60) return "now";
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  if (s < 86400 * 30) return `${Math.floor(s / 86400)}d`;
+  return `${Math.floor(s / (86400 * 30))}mo`;
+}
+function programIcon(p, size, color) {
+  if (!p?.icon) return div().size(size).rounded(size / 2).bg(color).flex_none();
+  return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
+}
+function inside(r, p) { return r && p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height; }
+function uid() { return `s${Date.now().toString(36)}${Math.floor(Math.random() * 1e4).toString(36)}`; }
+
+// A tab's label as the tab bar shows it: the name someone gave it, else its agent's live title, else its program.
+const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+function tabLabel(tab, lead) {
+  const prog = lead?.program?.name;
+  const base = tab.named ? tab.name : prog ?? `Tab ${tab.index}`;
+  if (!lead?.program?.agent) return base;
+  const live = clean(lead.title);
+  const path = /^[~/]|^[A-Za-z]:\\/.test((lead.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  const telling = live && live !== lead.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== lead.program.key;
+  return (tab.name === prog || !tab.named) && telling ? live : base;
+}
+
+// One card per tab: a tab is one piece of work in a space.
+export function buildItems() {
+  const ps = panes();
+  const ag = agents();
+  const items = [];
+  for (const s of spaces()) {
+    for (const tb of s.tabs) {
+      const tp = ps.filter((p) => p.tab === tb.id);
+      const lead = tp.find((p) => p.program?.agent) ?? tp.find((p) => p.focused) ?? tp[0];
+      items.push({
+        id: tb.id, tab: tb, space: s, name: tabLabel(tb, lead),
+        branch: lead?.branch ?? s.branch, cwd: lead?.cwd ?? s.folder,
+        status: tb.status, active: s.active && tb.active, settled: tb.settled,
+        changed: tb.changed_at ?? 0, agents: ag.filter((a) => a.tab === tb.id), panes: tp.length,
+      });
+    }
+  }
+  return items;
+}
+
+// ---------- view ----------
+
+export default class Board extends View {
+  init(_props, cx) {
+    this.focus = cx.focus_handle();
+    this.query = "";
+    this.search = InputState.new({ placeholder: "Search tabs, spaces, branches" });
+    this.search.on("change", (_e, cx) => { this.query = this.search.value(); cx.notify(); });
+    this.searchFocused = false;
+    this.search.on("focus", (_e, cx) => { this.searchFocused = true; cx.notify(); });
+    this.search.on("blur", (_e, cx) => { this.searchFocused = false; cx.notify(); });
+    this.clickToken = null;
+    this.scrolls = Array.from({ length: MAX_STATUSES }, () => ScrollHandle.new());
+    this.press = null;   // pointer down on a card, not yet a drag
+    this.drag = null;    // { id, from, gx, gy, w, px, py }
+    this.target = null;  // { zone: "col", status, index } | { zone: "pin" }
+    this.rects = { cards: {}, cols: {}, bodies: {}, pin: null, root: null };
+    this.visible = {};   // status -> visible ids (for hit testing)
+    this.hover = null;
+    this.expanded = {};
+    this.menu = null;    // { id, x, y }
+    this.panel = null;   // "settings" | "filter"
+    this.nameInputs = {};
+    this.renaming = null; // { id, input }
+    this.flash = null;   // { id, on }
+    this.justDropped = false;
+    this.pending = null; // { status, known: Set } after "+"
+    this.size = { width: 1200, height: 800 };
+    if (!checking()) cx.timer.after(30, () => this.focus.focus());
+    cx.timer.every(60000, (cx) => cx.notify()); // "3h" labels
+  }
+
+  async close() {
+    this.search?.release();
+    this.renaming?.input.release();
+    for (const i of Object.values(this.nameInputs)) i.release();
+  }
+
+  get b() { return loadBoard(shared(KEY)); }
+  save(b) { setShared(KEY, b); }
+  update(fn) { const b = JSON.parse(JSON.stringify(this.b)); fn(b); this.save(b); }
+  zoom() { return Number(settings()?.zoom) || 1; }
+  dismiss() { closeOverlay(props()?.overlay); }
+
+  // ----- actions -----
+
+  open(id) {
+    if (this.justDropped || this.drag) return;
+    this.clickToken = null;
+    const it = buildItems().find((x) => x.id === id);
+    if (!it) return;
+    run("space.select", { id: it.space.id });
+    run("tab.select", { id: it.tab.id });
+    this.dismiss();
+  }
+
+  // A single click opens the workspace a moment later, so a double-click can rename instead.
+  clickCard(e, id, cx) {
+    if (this.justDropped || this.drag) return;
+    if (e.click_count >= 2) { this.clickToken = null; return; }
+    const token = {};
+    this.clickToken = token;
+    cx.timer.after(230, () => { if (this.clickToken === token) this.open(id); });
+  }
+
+  startRename(id, cx) {
+    this.clickToken = null;
+    this.finishRename(false);
+    const sp = buildItems().find((s) => s.id === id);
+    if (!sp) return;
+    const value = this.b.cards[id]?.alias ?? sp.name;
+    const input = InputState.new({ value, placeholder: sp.name });
+    input.set_selected_range({ start: 0, end: value.length });
+    input.on("submit", (_e, cx) => { this.finishRename(true); cx.notify(); });
+    input.on("blur", (_e, cx) => { if (this.renaming?.input === input) { this.finishRename(true); cx.notify(); } });
+    this.renaming = { id, input };
+    this.menu = null;
+    input.focus();
+    cx?.timer.after(40, () => { if (this.renaming?.input === input) input.focus(); });
+    cx?.notify();
+  }
+
+  finishRename(save) {
+    const r = this.renaming;
+    if (!r) return;
+    this.renaming = null;
+    if (save) {
+      const sp = buildItems().find((s) => s.id === r.id);
+      const text = r.input.value().trim();
+      this.update((b) => {
+        const c = { ...(b.cards[r.id] ?? { status: statusOf(b, r.id) }) };
+        if (!text || text === sp?.name) delete c.alias; else c.alias = text;
+        b.cards[r.id] = c;
+      });
+    }
+    r.input.release();
+    this.focus.focus();
+  }
+
+  setPinned(id, pinned) {
+    this.update((b) => { b.cards[id] = { ...(b.cards[id] ?? { status: statusOf(b, id) }), pinned }; });
+  }
+
+  newIn(status) {
+    const space = spaces().find((s) => s.active) ?? spaces()[0];
+    this.pending = { status, at: Date.now(), known: new Set(buildItems().map((s) => s.id)) };
+    openOverlay({ mod: "prompt", kind: "dialog", width: 420, props: { title: "New tab", hint: `A new terminal tab in ${space?.name ?? "this space"}, on the board in “${this.b.statuses.find((s) => s.id === status)?.name ?? ""}”. Leave empty to name it later.`, command: { name: "tab.new", args: { focus: false, ...(space ? { space: space.id } : {}) } } } });
+  }
+
+  openPanel(which) {
+    if (this.panel === which) { this.closePanel(); return; }
+    this.closePanel();
+    this.panel = which;
+    this.menu = null;
+    if (which === "settings") for (const s of this.b.statuses) this.nameInput(s);
+  }
+
+  closePanel() {
+    for (const i of Object.values(this.nameInputs)) i.release();
+    this.nameInputs = {};
+    this.panel = null;
+    this.focus.focus();
+  }
+
+  nameInput(s) {
+    if (this.nameInputs[s.id]) return this.nameInputs[s.id];
+    const input = InputState.new({ value: s.name, placeholder: "Status name" });
+    input.on("change", () => this.update((b) => { const x = b.statuses.find((y) => y.id === s.id); if (x) x.name = input.value(); }));
+    input.on("submit", () => this.focus.focus());
+    this.nameInputs[s.id] = input;
+    return input;
+  }
+
+  editStatus(id, fn) { this.update((b) => { const s = b.statuses.find((x) => x.id === id); if (s) fn(s, b); }); }
+
+  moveStatus(id, dir) {
+    this.update((b) => {
+      const i = b.statuses.findIndex((s) => s.id === id), j = i + dir;
+      if (i < 0 || j < 0 || j >= b.statuses.length) return;
+      [b.statuses[i], b.statuses[j]] = [b.statuses[j], b.statuses[i]];
+    });
+  }
+
+  deleteStatus(id) {
+    const b = this.b;
+    if (b.statuses.length <= 1) return;
+    const list = buildItems();
+    const rest = b.statuses.filter((s) => s.id !== id);
+    const to = b.landing !== id ? b.landing : rest[0].id;
+    let next = JSON.parse(JSON.stringify(b));
+    for (const cid of columnIds(b, list, id)) next = moveCard(next, list, cid, to, null);
+    next.statuses = next.statuses.filter((s) => s.id !== id);
+    delete next.order[id];
+    if (next.landing === id) next.landing = to;
+    this.save(next);
+    this.nameInputs[id]?.release();
+    delete this.nameInputs[id];
+  }
+
+  addStatus() {
+    const b = this.b;
+    if (b.statuses.length >= MAX_STATUSES) return;
+    const s = { id: uid(), name: "New status", icon: "circle-dashed", color: COLORS[b.statuses.length % COLORS.length] };
+    this.update((x) => { x.statuses.push(s); });
+    const input = this.nameInput(s);
+    input.set_selected_range({ start: 0, end: s.name.length });
+    input.focus();
+  }
+
+  restoreDefaults() {
+    const list = buildItems();
+    let next = this.b;
+    const keep = new Set(DEFAULT_STATUSES.map((s) => s.id));
+    for (const s of next.statuses) if (!keep.has(s.id)) for (const cid of columnIds(next, list, s.id)) next = moveCard(next, list, cid, "progress", null);
+    next = { ...next, statuses: DEFAULT_STATUSES.map((s) => ({ ...s })), landing: "progress" };
+    this.save(next);
+    this.closePanel();
+    this.openPanel("settings");
+  }
+
+  // ----- drag and drop -----
+
+  cardDown(e, id, from, cx) {
+    if (this.renaming?.id === id) return;
+    this.justDropped = false;
+    this.menu = null;
+    const lp = e.local_position ?? { x: 12, y: 12 };
+    const z = this.zoom();
+    const w = Math.max(e.bounds?.width ?? 0, 260 * z);
+    this.rects = { cards: {}, cols: {}, bodies: {}, pin: null, root: this.rects.root };
+    this.press = { id, from, x: e.position.x, y: e.position.y, gx: Math.min(lp.x, w - 20), gy: lp.y, w };
+    cx.notify(); // attaches the window-wide move/up observers
+  }
+
+  windowMove(e, cx) {
+    this.rects.root = e.bounds ?? this.rects.root;
+    if (!this.press) return;
+    if (e.pressed_button !== "left") { this.cancelDrag(); cx.notify(); return; } // released outside the window
+    if (!this.drag) {
+      if (Math.hypot(e.position.x - this.press.x, e.position.y - this.press.y) < DRAG_START_PX) return;
+      this.drag = { ...this.press };
+      this.panel && this.closePanel();
+    }
+    this.drag.px = e.position.x;
+    this.drag.py = e.position.y;
+    this.target = this.hitTest(e.position);
+    this.autoScroll(e.position);
+    cx.notify();
+  }
+
+  windowUp(_e, cx) {
+    const d = this.drag, t = this.target;
+    this.press = null;
+    if (!d) { cx.notify(); return; }
+    this.drag = null;
+    this.target = null;
+    this.justDropped = true;
+    cx.timer.after(250, (cx) => { this.justDropped = false; cx.notify(); });
+    if (t?.zone === "pin") this.setPinned(d.id, true);
+    else if (t?.zone === "col" && !this.isNoop(d, t)) {
+      const ids = (this.visible[t.status] ?? []).filter((x) => x !== d.id);
+      const before = t.index < ids.length ? ids[t.index] : this.afterLastVisible(t.status, ids);
+      this.save(moveCard(this.b, buildItems(), d.id, t.status, before));
+      this.flashCard(d.id, cx);
+    }
+    cx.notify();
+  }
+
+  // With a search active, "at the end of what you see" means right after the last visible card.
+  afterLastVisible(status, ids) {
+    if (!ids.length) return null;
+    const full = columnIds(this.b, buildItems(), status).filter((x) => x !== this.drag?.id);
+    const i = full.indexOf(ids[ids.length - 1]);
+    return i >= 0 && i + 1 < full.length ? full[i + 1] : null;
+  }
+
+  isNoop(d, t) {
+    if (t.status !== d.from) return false;
+    const ids = this.visible[t.status] ?? [];
+    return ids.indexOf(d.id) === t.index; // same slot in the list without the card
+  }
+
+  cancelDrag() { this.press = null; this.drag = null; this.target = null; }
+
+  flashCard(id, cx) {
+    this.flash = { id, on: true };
+    cx.timer.after(40, (cx) => { if (this.flash?.id === id) { this.flash = { id, on: false }; cx.notify(); } });
+    cx.timer.after(900, (cx) => { if (this.flash?.id === id) { this.flash = null; cx.notify(); } });
+  }
+
+  hitTest(p) {
+    if (inside(this.rects.pin, p)) return { zone: "pin" };
+    for (const [status, r] of Object.entries(this.rects.cols)) {
+      if (!inside(r, p)) continue;
+      const ids = (this.visible[status] ?? []).filter((x) => x !== this.drag.id);
+      let index = ids.length;
+      for (let i = 0; i < ids.length; i++) {
+        const c = this.rects.cards[ids[i]];
+        if (c && p.y < c.y + c.height / 2) { index = i; break; }
+      }
+      return { zone: "col", status, index };
+    }
+    return null;
+  }
+
+  autoScroll(p) {
+    const t = this.target;
+    if (t?.zone !== "col") return;
+    const body = this.rects.bodies[t.status];
+    const si = this.b.statuses.findIndex((s) => s.id === t.status);
+    const ids = this.visible[t.status] ?? [];
+    if (!body || si < 0 || !ids.length) return;
+    const edge = 40 * this.zoom();
+    if (p.y > body.y + body.height - edge) {
+      const i = ids.findIndex((id) => { const r = this.rects.cards[id]; return r && r.y + r.height > body.y + body.height + 1; });
+      if (i >= 0) this.scrolls[si].scroll_to_item(i);
+    } else if (p.y < body.y + edge) {
+      let i = -1;
+      ids.forEach((id, k) => { const r = this.rects.cards[id]; if (r && r.y < body.y - 1) i = k; });
+      if (i >= 0) this.scrolls[si].scroll_to_item(i);
+    }
+  }
+
+  // ----- keyboard -----
+
+  key(e, cx) {
+    const k = e.keystroke;
+    if (k === "escape") {
+      if (this.drag || this.press) this.cancelDrag();
+      else if (this.renaming) this.finishRename(false);
+      else if (this.menu) this.menu = null;
+      else if (this.panel) this.closePanel();
+      else if (this.query) { this.search.set_value(""); this.query = ""; this.focus.focus(); }
+      else this.dismiss();
+      cx.stop_propagation();
+      cx.notify();
+      return;
+    }
+    if (this.renaming || this.panel === "settings") return;
+    if (k === "cmd-f") { this.search.focus(); cx.stop_propagation(); return; }
+  }
+
+  // ----- render pieces -----
+
+  palette() {
+    const t = theme();
+    const bg = solid(t.background, "#101216");
+    return {
+      t, bg,
+      panel: solid(t.popover, "#1f2228"),
+      fg: t.foreground, muted: t.muted, dim: t.dim, border: t.border, hover: t.hover, selected: t.selected, accent: t.accent,
+      col: "#ffffff07",
+      field: "#ffffff0a",
+    };
+  }
+
+  iconButton(c, id, icon, tip, action, on = false) {
+    return h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
+      .text_color(on ? c.fg : c.muted).when(on, (el) => el.bg(c.selected))
+      .hover((s) => s.bg(c.hover).text_color(c.fg)).tooltip(tip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { action(cx); cx.notify(); })
+      .child(svg(ic(icon)).size(14));
+  }
+
+  header(c, total) {
+    return h_flex().h(52).flex_none().px(16).gap(12).items_center()
+      .child(h_flex().gap(8).items_center().flex_none()
+        .child(svg(ic("board")).size(15).text_color(c.muted))
+        .child(div().text_size(14).font_semibold().text_color(c.fg).child("Board"))
+        .child(div().text_size(11.5).text_color(c.dim).child(`${total} tabs`)))
+      .child(h_flex().w(300).h(30).px(10).gap(8).items_center().rounded(8).bg(c.field).border_1().border_color(this.searchFocused ? c.accent + "88" : "#00000000")
+        .child(svg(ic("search")).size(13).text_color(c.dim))
+        .child(Input.new(this.search).flex_1().h(28).text_size(12.5).text_color(c.fg).bg("#00000000").border_0())
+        .when(Boolean(this.query), (el) => el.child(this.iconButton(c, "search-clear", "x", "Clear search", () => { this.search.set_value(""); this.query = ""; }))))
+      .child(div().flex_1())
+      .child(div().text_size(11).text_color(c.dim).child("Drag cards between columns · double-click to rename"))
+      .child(this.iconButton(c, "filter", "filter", "Filter", () => this.openPanel("filter"), this.panel === "filter" || this.b.filter !== "all" || this.b.hideEmpty))
+      .child(this.iconButton(c, "settings", "settings", "Board settings", () => this.openPanel("settings"), this.panel === "settings"))
+      .child(this.iconButton(c, "close", "x", "Close (Esc)", () => this.dismiss()));
+  }
+
+  pinStrip(c, pinned, byId) {
+    const over = this.target?.zone === "pin";
+    const dragging = Boolean(this.drag);
+    return h_flex().id("pin-strip").mx(16).h(38).flex_none().px(12).gap(8).items_center().rounded(8)
+      .bg(over ? c.accent + "1f" : c.col).border_1().border_color(over ? c.accent : (dragging ? c.accent + "55" : "#00000000"))
+      .when(dragging, (el) => el.border_dashed())
+      .when(Boolean(this.press), (el) => el.on_window_mouse_move((e) => { this.rects.pin = e.bounds; }))
+      .child(svg(ic("pin")).size(13).text_color(over ? c.accent : c.muted))
+      .child(div().text_size(12).font_medium().text_color(c.fg).child("Pinned"))
+      .when(!pinned.length || dragging, (el) => el.child(div().text_size(12).text_color(over ? c.accent : c.dim).child(over ? "Release to pin" : "Drop here to pin without changing status.")))
+      .when(pinned.length > 0 && !dragging, (el) => el.child(h_flex().flex_1().min_w(0).gap(6).overflow_hidden().children(pinned.map((sp) => this.pinChip(c, sp, byId)))));
+  }
+
+  pinChip(c, sp, byId) {
+    const b = this.b;
+    const st = b.statuses.find((s) => s.id === statusOf(b, sp.id));
+    const name = b.cards[sp.id]?.alias ?? sp.name;
+    return h_flex().id(`pin-${sp.id}`).h(26).pl(8).pr(4).gap(6).items_center().rounded(6).flex_none().max_w(220)
+      .bg(sp.active ? c.selected : c.field).hover((s) => s.bg(c.hover)).cursor_pointer()
+      .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.cardDown(e, sp.id, st?.id, cx); })
+      .on_click((e, cx) => { if (e.click_count < 2) this.clickCard(e, sp.id, cx); })
+      .child(svg(ic(st?.icon ?? "circle")).size(12).text_color(st?.color ?? c.dim))
+      .child(div().min_w(0).truncate().text_size(12).text_color(c.fg).child(name))
+      .child(h_flex().id(`unpin-${sp.id}`).size(18).items_center().justify_center().rounded(4).text_color(c.dim).hover((s) => s.bg(c.hover).text_color(c.fg)).tooltip("Unpin")
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); this.setPinned(sp.id, false); })
+        .child(svg(ic("x")).size(11)));
+  }
+
+  column(c, st, si, ids, byId, agentsBy, width) {
+    const t = this.target;
+    const over = t?.zone === "col" && t.status === st.id;
+    const dragId = this.drag?.id;
+    const others = ids.filter((x) => x !== dragId);
+    const noop = over && this.drag && this.isNoop(this.drag, t);
+    const lineBefore = over && !noop && t.index < others.length ? others[t.index] : null;
+    const lineAfter = over && !noop && t.index >= others.length && others.length ? others[others.length - 1] : null;
+    const tracking = Boolean(this.press);
+    return v_flex().id(`col-${st.id}`).w(width).flex_none().h_full().min_h(0).rounded(10).overflow_hidden()
+      .bg(over ? st.color + "14" : c.col)
+      .border_1().border_color(over ? st.color + "88" : c.border)
+      .when(tracking, (el) => el.on_window_mouse_move((e) => { this.rects.cols[st.id] = e.bounds; }))
+      .child(div().h(2).flex_none().bg(st.color).opacity(over ? 1 : 0.85))
+      .child(h_flex().h(40).flex_none().pl(12).pr(6).gap(8).items_center().border_b(1).border_color(c.border)
+        .child(svg(ic(st.icon)).size(14).text_color(st.color))
+        .child(div().min_w(0).truncate().text_size(12.5).font_semibold().text_color(c.fg).child(st.name || "Untitled"))
+        .child(div().px(6).h(16).flex_none().flex().items_center().rounded(8).bg(c.field).text_size(10.5).text_color(c.muted).child(String(ids.length)))
+        .child(div().flex_1())
+        .child(this.iconButton(c, `add-${st.id}`, "plus", `New tab in ${st.name}`, () => this.newIn(st.id))))
+      .child(v_flex().id(`body-${st.id}`).flex_1().min_h(0).p(6).gap(4).overflow_y_scrollbar().track_scroll(this.scrolls[si])
+        .when(tracking, (el) => el.on_window_mouse_move((e) => { this.rects.bodies[st.id] = e.bounds; }))
+        .when(!ids.length, (el) => el.child(v_flex().h(76).flex_none().items_center().justify_center().gap(4).rounded(8).border_1().border_dashed()
+          .border_color(over ? st.color : c.border).bg(over ? st.color + "10" : "#00000000")
+          .text_size(11.5).text_color(over ? st.color : c.dim)
+          .child(over ? "Release to move here" : (this.query ? "No matches" : "Empty"))))
+        .when(ids.length > 0 && others.length === 0 && over, (el) => el.child(div().h(2).mx(4).rounded(1).bg(st.color)))
+        .children(ids.map((id) => this.card(c, byId.get(id), st, agentsBy.get(id) ?? [], id === lineBefore ? "top" : (id === lineAfter ? "bottom" : null))))
+        .child(div().h(24).flex_none()));
+  }
+
+  leadIcon(c, sp) {
+    const t = c.t;
+    if (sp.status === "working") return svg("mods/workspace-chrome/spinner.svg").size(13).flex_none().text_color(t.working).spin(900);
+    if (sp.status === "blocked") return svg(ic("circle-alert")).size(13).flex_none().text_color(t.blocked);
+    if (sp.status === "done") return svg(ic("circle-check")).size(13).flex_none().text_color(t.done);
+    return svg(ic(sp.branch ? "git-branch" : "folder")).size(13).flex_none().text_color(c.dim);
+  }
+
+  avatar(it) {
+    const sp = it.space;
+    const colors = shared("space.colors") ?? {};
+    const key = colors[sp.id] ?? "ansi6";
+    const fill = key.startsWith("#") ? key : (MARK[key] ?? "#22a99a");
+    return h_flex().size(16).flex_none().rounded(4).bg(fill).items_center().justify_center().text_size(9.5).font_bold().text_color("#ffffff").tooltip(`Space: ${sp.name}`).child(initial(sp.name));
+  }
+
+  cardBody(c, sp, st, list, { ghost = false } = {}) {
+    const b = this.b;
+    const spacesMany = this.spaceCount > 1;
+    const card = b.cards[sp.id] ?? {};
+    const alias = card.alias;
+    const name = alias ?? sp.name;
+    const renaming = !ghost && this.renaming?.id === sp.id;
+    const hovered = !ghost && this.hover === sp.id && !this.drag;
+    const changed = sp.changed;
+    const sorted = [...list].sort((a, z) => (RANK[a.status] ?? 9) - (RANK[z.status] ?? 9));
+    const open = !ghost && this.expanded[sp.id];
+    return v_flex().gap(4)
+      .child(h_flex().h(24).gap(8).items_center()
+        .child(this.leadIcon(c, sp))
+        .child(this.avatar(sp))
+        .when(renaming, (el) => el.child(Input.new(this.renaming.input).flex_1().h(24).px(6).rounded(5).bg(c.bg).border_1().border_color(c.accent).text_size(12.8).text_color(c.fg)))
+        .when(!renaming, (el) => el.child(div().id(`title-${sp.id}`).flex_1().min_w(0).truncate().text_size(12.8).text_color(sp.status === "idle" && !sp.active ? c.muted : c.fg)
+          .when(Boolean(alias), (x) => x.font_medium())
+          .child(name)))
+        .when(Boolean(card.pinned) && !renaming, (el) => el.child(svg(ic("pin")).size(11).flex_none().text_color(c.dim)))
+        .when(sp.active && !renaming, (el) => el.child(div().size(6).flex_none().rounded(3).bg(c.accent)))
+        .when(hovered && !renaming, (el) => el.child(h_flex().id(`rename-${sp.id}`).size(20).flex_none().items_center().justify_center().rounded(5).text_color(c.dim)
+          .hover((s) => s.bg(c.hover).text_color(c.fg)).tooltip("Rename on board only")
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { cx.stop_propagation(); this.startRename(sp.id, cx); })
+          .child(svg(ic("pencil")).size(11))))
+        .when(!hovered && !renaming, (el) => el.child(div().flex_none().text_size(10.5).text_color(c.dim).child(ago(changed)))))
+      .when(Boolean(alias) || Boolean(sp.branch && sp.branch !== name) || spacesMany, (el) => el.child(h_flex().pl(45).gap(6).items_center().text_size(10.8).text_color(c.dim)
+        .when(Boolean(alias), (x) => x.child(div().flex_none().max_w(160).truncate().child(sp.name)))
+        .when(Boolean(alias) && (spacesMany || Boolean(sp.branch)), (x) => x.child("·"))
+        .when(spacesMany, (x) => x.child(div().flex_none().max_w(120).truncate().child(sp.space.name)))
+        .when(spacesMany && Boolean(sp.branch) && sp.branch !== name, (x) => x.child("·"))
+        .when(Boolean(sp.branch) && sp.branch !== name, (x) => x.child(div().min_w(0).truncate().child(sp.branch)))))
+      .when(list.length > 0, (el) => el.child(this.agentStrip(c, sp, sorted, open, ghost)))
+      .when(open, (el) => el.child(v_flex().pl(24).gap(1).children(sorted.map((a) => this.agentRow(c, a)))));
+  }
+
+  agentStrip(c, sp, sorted, open, ghost) {
+    const t = c.t;
+    const top = sorted[0];
+    const tone = t[top.status] ?? c.dim;
+    const shown = sorted.slice(0, 4);
+    return h_flex().id(`strip-${sp.id}`).ml(21).h(24).px(6).gap(5).items_center().rounded(6).bg(c.field).border_1().border_color(open ? c.border : "#00000000")
+      .when(!ghost, (el) => el.cursor_pointer().hover((s) => s.bg(c.hover))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); this.expanded[sp.id] = !open; cx.notify(); }))
+      .child(top.status === "working"
+        ? svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(tone).spin(900)
+        : svg(ic(top.status === "blocked" ? "circle-alert" : "circle-check")).size(11).flex_none().text_color(tone))
+      .child(h_flex().gap(3).items_center().children(shown.map((a) => programIcon(a.program, 12, c.muted))))
+      .when(sorted.length > shown.length, (el) => el.child(div().text_size(10.5).text_color(c.dim).child(`+${sorted.length - shown.length}`)))
+      .child(div().flex_1())
+      .when(sorted.some((a) => a.status === "blocked"), (el) => el.child(div().text_size(10.5).text_color(t.blocked).child("needs you")))
+      .child(svg(ic("chevron-right")).size(11).text_color(c.dim).when(open, (x) => x.opacity(0.5)));
+  }
+
+  agentRow(c, a) {
+    const t = c.t;
+    return h_flex().id(`agent-${a.address}`).h(22).px(6).gap(6).items_center().rounded(5).cursor_pointer().hover((s) => s.bg(c.hover))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); run("agent.focus", { terminal: a.address }); this.dismiss(); })
+      .child(div().size(6).flex_none().rounded(3).bg(t[a.status] ?? c.dim))
+      .child(programIcon(a.program, 12, c.muted))
+      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(c.muted).child(a.pane_name || a.title || a.program?.name || a.address))
+      .child(div().flex_none().text_size(10.5).text_color(c.dim).child(a.status));
+  }
+
+  card(c, sp, st, list, line) {
+    if (!sp) return div();
+    const isSource = this.drag?.id === sp.id;
+    const flash = this.flash?.id === sp.id;
+    const renaming = this.renaming?.id === sp.id;
+    return div().id(`card-${sp.id}`).relative().flex_none().px(8).py(7).rounded(8)
+      .border_1()
+      .when(!isSource, (el) => el.border_color(sp.active ? c.border : "#00000000").bg(sp.active ? c.selected : "#00000000")
+        .when(!this.drag, (x) => x.hover((s) => s.bg(c.hover)).cursor_pointer()))
+      .when(isSource, (el) => el.border_dashed().border_color(st.color + "aa").bg(st.color + "0d").opacity(0.45))
+      .when(Boolean(this.press), (el) => el.on_window_mouse_move((e) => { this.rects.cards[sp.id] = e.bounds; }))
+      .on_hover((h, cx) => { const next = h ? sp.id : (this.hover === sp.id ? null : this.hover); if (next !== this.hover) { this.hover = next; cx.notify(); } })
+      .when(!renaming, (el) => el
+        .on_mouse_down("left", (e, cx) => {
+          if (e.click_count === 2) { this.cancelDrag(); this.startRename(sp.id, cx); return; }
+          this.cardDown(e, sp.id, st.id, cx);
+        })
+        .on_click((e, cx) => this.clickCard(e, sp.id, cx))
+        .on_mouse_down("right", (e, cx) => { cx.stop_propagation(); this.openMenu(e, sp.id); cx.notify(); }))
+      .child(this.cardBody(c, sp, st, list))
+      .when(flash, (el) => el.child(div().absolute().top(0).left(0).right(0).bottom(0).rounded(8).border_1().border_color(st.color).bg(st.color + "22")
+        .opacity(this.flash?.on ? 1 : 0).transition("opacity", { duration: 800, easing: "ease-out" })))
+      .when(line === "top", (el) => el.child(this.dropLine(st, "top")))
+      .when(line === "bottom", (el) => el.child(this.dropLine(st, "bottom")));
+  }
+
+  dropLine(st, edge) {
+    const l = h_flex().absolute().left(-2).right(-2).h(2).items_center().rounded(1).bg(st.color)
+      .child(div().absolute().left(-3).size(8).rounded(4).bg(st.color));
+    return edge === "top" ? l.top(-4) : l.bottom(-4);
+  }
+
+  ghost(c, byId, agentsBy) {
+    const d = this.drag;
+    const sp = byId.get(d.id);
+    const root = this.rects.root;
+    if (!sp || !root || d.px == null) return div();
+    const z = this.zoom();
+    const st = this.b.statuses.find((s) => s.id === (this.target?.zone === "col" ? this.target.status : d.from)) ?? this.b.statuses[0];
+    const x = (d.px - root.x - d.gx) / z, y = (d.py - root.y - d.gy) / z;
+    return div().absolute().left(x).top(y).w(d.w / z).px(8).py(7).rounded(8)
+      .bg(c.panel).border_1().border_color(st.color).shadow_xl().opacity(0.96)
+      .child(this.cardBody(c, sp, st, agentsBy.get(sp.id) ?? [], { ghost: true }))
+      .when(this.target == null, (el) => el.opacity(0.7));
+  }
+
+  openMenu(e, id) {
+    const root = this.rects.root;
+    const z = this.zoom();
+    const x = root ? (e.position.x - root.x) / z : 200;
+    const y = root ? (e.position.y - root.y) / z : 200;
+    this.panel && this.closePanel();
+    this.menu = { id, x, y };
+  }
+
+  contextMenu(c) {
+    const m = this.menu;
+    const sp = buildItems().find((s) => s.id === m.id);
+    if (!sp) return div();
+    const b = this.b;
+    const card = b.cards[sp.id] ?? {};
+    const cur = statusOf(b, sp.id);
+    const W = 230;
+    const H = 36 + 30 * (3 + (card.alias ? 1 : 0) + b.statuses.length) + 24;
+    const x = Math.min(m.x, this.size.width - W - 8), y = Math.min(m.y, this.size.height - H - 8);
+    const item = (id, icon, label, action, opts = {}) => h_flex().id(id).h(28).px(8).gap(8).items_center().rounded(6).cursor_pointer()
+      .text_size(12.5).text_color(opts.danger ? c.t.blocked : c.fg).hover((s) => s.bg(c.hover))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { this.menu = null; action(cx); cx.notify(); })
+      .child(svg(ic(icon)).size(13).text_color(opts.color ?? c.muted))
+      .child(div().flex_1().child(label))
+      .when(Boolean(opts.hint), (el) => el.child(div().text_size(11).text_color(c.dim).child(opts.hint)))
+      .when(Boolean(opts.check), (el) => el.child(svg(ic("check")).size(12).text_color(c.accent)));
+    return v_flex().id("ctx").absolute().left(Math.max(8, x)).top(Math.max(8, y)).w(W).p(5).gap(1).rounded(10)
+      .bg(c.panel).border_1().border_color(c.border).shadow_xl()
+      .on_mouse_down_out((_e, cx) => { this.menu = null; cx.notify(); })
+      .child(item("m-open", "open", "Open tab", () => this.open(sp.id), { hint: "↵" }))
+      .child(item("m-rename", "pencil", "Rename on board", (cx) => this.startRename(sp.id, cx), { hint: "2× click" }))
+      .when(Boolean(card.alias), (el) => el.child(item("m-reset", "reset", `Use “${sp.name}”`, () => this.update((x) => { const k = { ...(x.cards[sp.id] ?? {}) }; delete k.alias; x.cards[sp.id] = k; }))))
+      .child(item("m-pin", card.pinned ? "pin-off" : "pin", card.pinned ? "Unpin" : "Pin", () => this.setPinned(sp.id, !card.pinned)))
+      .child(div().h(1).my(4).bg(c.border))
+      .child(div().px(8).pb(2).text_size(10.5).text_color(c.dim).child("Move to"))
+      .children(b.statuses.map((s) => item(`m-to-${s.id}`, s.icon, s.name || "Untitled", (cx) => {
+        if (s.id !== cur) { this.save(moveCard(this.b, buildItems(), sp.id, s.id, null)); this.flashCard(sp.id, cx); }
+      }, { color: s.color, check: s.id === cur })));
+  }
+
+  filterPanel(c) {
+    const b = this.b;
+    const opt = (id, label, sub) => h_flex().id(`f-${id}`).h(40).px(10).gap(10).items_center().rounded(8).cursor_pointer().hover((s) => s.bg(c.hover))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click(() => this.update((x) => { x.filter = id; }))
+      .child(div().size(14).flex_none().rounded(7).border_1().border_color(b.filter === id ? c.accent : c.t.input)
+        .when(b.filter === id, (el) => el.flex().items_center().justify_center().child(div().size(6).rounded(3).bg(c.accent))))
+      .child(v_flex().child(div().text_size(12.5).text_color(c.fg).child(label)).child(div().text_size(11).text_color(c.dim).child(sub)));
+    return v_flex().id("filter-panel").absolute().top(48).right(52).w(280).p(8).gap(2).rounded(12)
+      .bg(c.panel).border_1().border_color(c.border).shadow_xl()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(div().px(10).py(6).text_size(11).font_semibold().text_color(c.dim).child("Show"))
+      .child(opt("all", "All tabs", "Every tab in every space"))
+      .child(opt("agents", "With agents", "Tabs running at least one agent"))
+      .child(opt("attention", "Needs you", "Blocked or finished while you were away"))
+      .child(div().h(1).my(6).bg(c.border))
+      .child(this.toggleRow(c, "hide-empty", "Hide empty columns", b.hideEmpty, () => this.update((x) => { x.hideEmpty = !x.hideEmpty; })));
+  }
+
+  toggleRow(c, id, label, on, action) {
+    return h_flex().id(id).h(34).px(10).gap(10).items_center().rounded(8).cursor_pointer().hover((s) => s.bg(c.hover))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { action(); cx.notify(); })
+      .child(div().flex_1().text_size(12.5).text_color(c.fg).child(label))
+      .child(div().w(30).h(18).flex_none().rounded(9).relative().bg(on ? c.accent : c.t.input)
+        .child(div().absolute().top(2).left(on ? 14 : 2).size(14).rounded(7).bg(on ? c.t.accent_foreground : c.muted).transition("left", 140)));
+  }
+
+  settingsPanel(c) {
+    const b = this.b;
+    const n = b.statuses.length;
+    const small = (id, icon, tip, action, enabled = true, danger = false) => h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(6)
+      .text_color(enabled ? (danger ? c.muted : c.muted) : c.dim).opacity(enabled ? 1 : 0.35)
+      .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(c.hover).text_color(danger ? c.t.blocked : c.fg)).tooltip(tip)
+        .on_click((_e, cx) => { action(); cx.notify(); }))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(svg(ic(icon)).size(13));
+    const row = (s, i) => {
+      const input = this.nameInputs[s.id];
+      return h_flex().id(`st-${s.id}`).h(44).px(8).gap(6).items_center().rounded(8).border_1().border_color(c.border).bg("#ffffff05")
+        .child(h_flex().id(`st-icon-${s.id}`).size(26).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
+          .hover((x) => x.bg(c.hover)).tooltip("Change icon")
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click(() => this.editStatus(s.id, (x) => { x.icon = ICONS[(ICONS.indexOf(x.icon) + 1) % ICONS.length]; }))
+          .child(svg(ic(s.icon)).size(14).text_color(s.color)))
+        .child(input ? Input.new(input).flex_1().h(30).px(8).rounded(7).bg(c.bg).border_1().border_color(c.t.input).text_size(12.5).text_color(c.fg) : div().flex_1().child(s.name))
+        .child(h_flex().id(`st-color-${s.id}`).size(26).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
+          .hover((x) => x.bg(c.hover)).tooltip("Change color")
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click(() => this.editStatus(s.id, (x) => { x.color = COLORS[(COLORS.indexOf(x.color) + 1) % COLORS.length]; }))
+          .child(div().size(14).rounded(7).bg(s.color).border_1().border_color("#ffffff33")))
+        .child(small(`st-up-${s.id}`, "arrow-left", "Move left", () => this.moveStatus(s.id, -1), i > 0))
+        .child(small(`st-down-${s.id}`, "arrow-right", "Move right", () => this.moveStatus(s.id, 1), i < n - 1))
+        .child(small(`st-del-${s.id}`, "trash", `Delete (cards move to ${b.statuses.find((x) => x.id === (b.landing !== s.id ? b.landing : b.statuses.find((y) => y.id !== s.id)?.id))?.name ?? "another status"})`, () => this.deleteStatus(s.id), n > 1, true));
+    };
+    return div().id("settings-wrap").absolute().top(48).right(16).w(380).rounded(12).overflow_hidden()
+      .bg(c.panel).border_1().border_color(c.border).shadow_xl()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(v_flex().id("settings-panel").w_full().max_h(this.size.height - 70).p(12).gap(8).overflow_y_scrollbar()
+      .child(v_flex().gap(3).px(2)
+        .child(div().text_size(13).font_semibold().text_color(c.fg).child("Board settings"))
+        .child(div().text_size(11.5).text_color(c.dim).child("Statuses and names here live only on the board. Spaces, tabs and panes keep their own names.")))
+      .child(div().pt(4).px(2).text_size(11).font_semibold().text_color(c.dim).child("New tabs land in"))
+      .child(h_flex().flex_wrap().gap(6).px(2).children(b.statuses.map((s) => h_flex().id(`land-${s.id}`).h(26).px(8).gap(6).items_center().rounded(13).cursor_pointer()
+        .border_1().border_color(b.landing === s.id ? s.color : c.border).bg(b.landing === s.id ? s.color + "1f" : "#00000000")
+        .hover((x) => x.bg(c.hover))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click(() => this.update((x) => { x.landing = s.id; }))
+        .child(svg(ic(s.icon)).size(12).text_color(s.color))
+        .child(div().text_size(12).text_color(c.fg).child(s.name || "Untitled")))))
+      .child(div().pt(6).px(2).text_size(11).font_semibold().text_color(c.dim).child("Statuses"))
+      .children(b.statuses.map(row))
+      .child(h_flex().pt(2).items_center()
+        .child(h_flex().id("st-add").h(30).px(8).gap(6).items_center().rounded(7).text_size(12.5)
+          .text_color(n >= MAX_STATUSES ? c.dim : c.fg)
+          .when(n < MAX_STATUSES, (el) => el.cursor_pointer().hover((x) => x.bg(c.hover)).on_click((_e, cx) => { this.addStatus(); cx.notify(); }))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(svg(ic("plus")).size(13)).child("Add status"))
+        .child(div().flex_1())
+        .child(h_flex().id("st-reset").h(30).px(8).gap(6).items_center().rounded(7).text_size(12).text_color(c.dim).cursor_pointer()
+          .hover((x) => x.bg(c.hover).text_color(c.fg))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { this.restoreDefaults(); cx.notify(); })
+          .child(svg(ic("reset")).size(12)).child("Restore defaults"))));
+  }
+
+  // New spaces (and the one "+" just made) get a status the first time the board sees them.
+  adopt(b, list) {
+    let changed = false;
+    const next = JSON.parse(JSON.stringify(b));
+    if (this.pending && Date.now() - this.pending.at > 120000) this.pending = null;
+    for (const sp of list) {
+      if (this.pending && !this.pending.known.has(sp.id)) {
+        next.cards[sp.id] = { ...(next.cards[sp.id] ?? {}), status: this.pending.status };
+        next.order[this.pending.status] = [...columnIds(next, list, this.pending.status).filter((x) => x !== sp.id), sp.id];
+        this.pending = null;
+        changed = true;
+      } else if (!next.cards[sp.id]) {
+        next.cards[sp.id] = { status: next.landing };
+        changed = true;
+      }
+    }
+    if (changed) this.save(next);
+    return changed ? loadBoard(next) : b;
+  }
+
+  matches(sp, b, list) {
+    if (b.filter === "agents" && !list.length) return false;
+    if (b.filter === "attention" && !list.some((a) => a.status === "blocked" || a.status === "done")) return false;
+    const q = this.query.trim().toLowerCase();
+    if (!q) return true;
+    const hay = [b.cards[sp.id]?.alias, sp.name, sp.branch, sp.cwd, sp.space.name, sp.space.machine, ...sp.agents.map((a) => a.program?.name)].filter(Boolean).join(" ").toLowerCase();
+    return q.split(/\s+/).every((w) => hay.includes(w));
+  }
+
+  render() {
+    const c = this.palette();
+    const list = buildItems();
+    this.spaceCount = spaces().length;
+    const b = checking() ? this.b : this.adopt(this.b, list);
+    const byId = new Map(list.map((sp) => [sp.id, sp]));
+    const agentsBy = new Map(list.map((it) => [it.id, it.agents]));
+
+    this.visible = {};
+    const cols = b.statuses.map((st, si) => {
+      const ids = columnIds(b, list, st.id).filter((id) => this.matches(byId.get(id), b, agentsBy.get(id) ?? []));
+      this.visible[st.id] = ids;
+      return { st, si, ids };
+    });
+    const shownCols = b.hideEmpty && !this.drag ? cols.filter((x) => x.ids.length) : cols;
+    const pinned = list.filter((sp) => b.cards[sp.id]?.pinned && this.matches(sp, b, agentsBy.get(sp.id) ?? []));
+    const gap = 12, pad = 16;
+    const avail = this.size.width - pad * 2 - gap * Math.max(0, shownCols.length - 1);
+    const width = Math.max(250, Math.floor(avail / Math.max(1, shownCols.length)));
+
+    return v_flex().id("board-root").track_focus(this.focus).on_key_down((e, cx) => this.key(e, cx))
+      .relative().size_full().rounded(14).overflow_hidden()
+      .bg(c.bg).border_1().border_color(c.border).text_color(c.fg)
+      .when(Boolean(this.drag), (el) => el.cursor_grabbing())
+      .on_size_change((size, cx) => { const z = this.zoom(); this.size = { width: size.width / z, height: size.height / z }; cx.notify(); })
+      .on_mouse_move((e) => { if (e.bounds) this.rects.root = e.bounds; })
+      .when(Boolean(this.press), (el) => el
+        .on_window_mouse_move((e, cx) => this.windowMove(e, cx))
+        .on_window_mouse_up("left", (e, cx) => this.windowUp(e, cx)))
+      .on_mouse_down("left", (_e, cx) => { if (this.panel || this.menu) { this.menu = null; this.panel && this.closePanel(); cx.notify(); } })
+      .child(this.header(c, list.length))
+      .child(v_flex().id("board-body").flex_1().min_h(0)
+        .on_mouse_down("left", (_e, cx) => {
+          cx.stop_propagation();
+          if (this.panel || this.menu) { this.menu = null; this.panel && this.closePanel(); cx.notify(); }
+        })
+        .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
+        .child(this.pinStrip(c, pinned, byId))
+        .child(div().id("board-cols").flex_1().min_h(0).mt(12).overflow_x_scrollbar()
+          .child(h_flex().h_full().px(pad).pb(pad).gap(gap)
+            .children(shownCols.map(({ st, si, ids }) => this.column(c, st, si, ids, byId, agentsBy, width))))))
+      .when(Boolean(this.drag), (el) => el.child(this.ghost(c, byId, agentsBy)))
+      .when(Boolean(this.menu), (el) => el.child(this.contextMenu(c)))
+      .when(this.panel === "filter", (el) => el.child(this.filterPanel(c)))
+      .when(this.panel === "settings", (el) => el.child(this.settingsPanel(c)));
+  }
+
+}

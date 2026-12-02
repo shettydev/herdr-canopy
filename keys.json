@@ -1,0 +1,6 @@
+{
+  "global": {
+    "cmd-shift-b": "mod.open:board",
+    "cmd-shift-t": "session-keeper.reopen"
+  }
+}

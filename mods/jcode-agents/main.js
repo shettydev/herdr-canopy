@@ -3,6 +3,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, exec, appHome, checking } from "herdr";
+import { isJcodeAgent, resolveAgentDisplay } from "./label.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -25,12 +26,6 @@ function toggleSidebar() {
   run("layout.resize", { id: "sidebar", px: narrow() ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44 });
 }
 
-// Drops what an agent puts before its title: a status glyph or spinner and the separator
-// after it ("✦  Working", "⠋ - Thinking"), and Codex's blinking "[ ! ] " / "[ . ] " mark.
-// Stops at an opening bracket or quote, so a title that starts with one ("[web] login") keeps it,
-// and at an emoji ("🔴 login", "❤️ deploy"), except for known status marks.
-const clean = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
-
 function leadPanes(all) {
   const leads = new Map();
   for (const p of all) {
@@ -40,15 +35,6 @@ function leadPanes(all) {
     if (!current || (!current.program?.agent && (p.program?.agent || (!current.focused && p.focused)))) leads.set(p.tab, p);
   }
   return leads;
-}
-
-function title(tab, l) {
-  const prog = l?.program?.name;
-  const live = clean(l?.title);
-  // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
-  const path = /^[~/]|^[A-Za-z]:\\/.test((l?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
-  const telling = live && live !== (l?.terminal ?? l?.address) && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== l?.program?.key;
-  return (tab.name === prog || !tab.named) && telling ? live : tab.name;
 }
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 // A sub-agent without a pane isn't in agents(): its raw word, error counting as
@@ -101,7 +87,7 @@ export default class Agents extends View {
   }
 
   refreshJcode(cx) {
-    const addrs = agents().filter((a) => !a.address.includes("/") && /jcode/i.test(`${a.app ?? ""} ${a.program?.key ?? ""} ${a.program?.name ?? ""}`)).map((a) => a.address);
+    const addrs = agents().filter((a) => !a.address.includes("/") && isJcodeAgent(a)).map((a) => a.address);
     if (!addrs.length) return;
     cx.spawn(async (cx) => {
       try {
@@ -304,12 +290,12 @@ export default class Agents extends View {
     // Read the pane snapshot once: every host read copies the whole list into JS.
     const leads = leadPanes(panes());
     const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
-    const labels = new Map(list.map(a => {
+    const displays = new Map(list.map(a => {
       const tab = tabs.get(a.tab);
       const many = tabCounts.get(a.tab) > 1;
-      return [a.address, tab ? title(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab)) : (a.title || a.program?.name || "")];
+      return [a.address, resolveAgentDisplay({ agent: a, tab, lead: leads.get(a.tab), many, jcode: this.jcode?.[a.address] })];
     }));
-    const label = (a) => labels.get(a.address);
+    const label = (a) => displays.get(a.address).label;
     const detail = new Map(list.map(a => [a.address, /^\d+$/.test(label(a)) ? null : label(a)]));
     const seen = {};
     for (const a of list) { const k = `${a.space_name}\u0000${detail.get(a.address) ?? ""}`; seen[k] = (seen[k] ?? 0) + 1; }
@@ -319,10 +305,11 @@ export default class Agents extends View {
 
     const row = (a, i, subs = []) => {
       const jc = this.jcode?.[a.address];
-      const pic = jc
+      const emoji = displays.get(a.address).emoji;
+      const pic = emoji
         ? div().id(`jc-${a.address}`).w(16).h(16).flex_none().flex().items_center().justify_center().text_size(13)
-            .tooltip(`${jc.server_icon} ${jc.server || "jcode"} · ${jc.emoji} ${jc.session}`)
-            .child(jc.emoji)
+            .when(Boolean(jc), (el) => el.tooltip(`${jc.server_icon} ${jc.server || "jcode"} · ${emoji} ${jc.session}`))
+            .child(emoji)
         : icon(a.program, 16, t.foreground);
       const more = detail.get(a.address);
       // An agent on another machine (`vps/t7`) says which.

@@ -11,6 +11,8 @@ A Ghostty-style frosted dark glass layout for [Herdr](https://herdr.dev) built f
 - **Workspace Kanban Board (`board`)**: Orca-style full-screen board (`⌘⇧B` or **Board** in the status bar) with one card per tab across all spaces, drag-and-drop columns, Pinned strip, search/filters, custom statuses, and board-only card aliases.
 - **Session Keeper (`session-keeper`)**: snapshots local tab split trees and running `claude` / `jcode` sessions, auto-resumes agents if `herdr-core` recreates a terminal after crash/reboot, and reopens closed tabs with `⌘⇧T`.
 - **Claude usage status bar (`canopy-status`)**: live 5-hour and 7-day Claude usage progress bars with reset countdowns (via `jcode usage --json`) alongside a quick **Board** launcher.
+- **Bots & Automations (`automations`, `bots`)**: the top of the sidebar is a `Spaces | Bots | Automations` stack switched by an icon tab bar (the active tab shows its name, a pill slides between tabs). Automations are Markdown files in `automations/` (schedule or agent-finished triggers, a precheck, guards, result sinks) fired by a Bun runner that can keep running with the window closed via a macOS LaunchAgent. Bots are `hc` templates with a per-bot memory file. Runs open as normal Herdr tabs, results land in an inbox.
+- **Space avatars (`canopy-spaces`)**: click a space's avatar to give it one of 48 icons and 14 colors, and choose how every space is shown: Icon + color, Icon (colored outline), Color, or Letter.
 - **jcode-aware Agents sidebar (`jcode-agents`)**: shows `jcode` session animal emojis and server/session tooltips while keeping full support for every other coding agent.
 
 ![Canopy Workspace Board](board.png)
@@ -22,6 +24,12 @@ Paste this into your coding agent (Claude Code, Codex, Antigravity, etc.):
 ```text
 Read ~/.config/herdr-app/AGENTS.md, then add this layout: herdr.dev/layouts/shettydev/herdr-canopy
 ```
+
+### Bots & Automations setup
+
+- Copy `automations/` and `bots/` into `~/.config/herdr-app/` and `templates/reviewer.md` into `~/.config/herdr-core/templates/`.
+- The two example automations ship with `enabled: false`. Point `target.folder` / `space` at your repo before enabling them.
+- Start the runner from the power button in the Automations header. It installs `~/Library/LaunchAgents/dev.herdr.runner.plist` so runs continue while Herdr is closed. A sleeping Mac runs nothing: missed runs catch up on wake within each automation's `grace`.
 
 ## Shortcuts (`keys.json`)
 
@@ -37,6 +45,7 @@ Read ~/.config/herdr-app/AGENTS.md, then add this layout: herdr.dev/layouts/shet
 - **`gh`** *(optional)* for PR pills and CI status in the Worktrees panel
 - **`jcode`** *(optional)* for Claude 5h/7d usage bars in `canopy-status` and session emojis in `jcode-agents` (everything else works without it)
 - **`python3`** *(optional)* used by `jcode-agents` only when local `jcode` sessions are running
+- **`bun`** for the automations runner (`automations/runner.ts`); macOS for the LaunchAgent background mode
 
 See [RECIPE.md](RECIPE.md) for the complete architecture, colors, behavior, and rebuild specification.
 

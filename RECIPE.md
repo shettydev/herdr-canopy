@@ -9,7 +9,11 @@ A Ghostty-inspired frosted-glass upgrade to Herdr's main window built for runnin
 - **Frosted dark glass window** (`titlebar: "none"`, `window_blur: true`, `terminal_opacity: 0.0`, `theme: "github-dark"`): a single translucent tint (`canvas: #101216cc`, 80% opacity) sits behind the entire window while `background`, `chrome` (`#10121600`) and pane frames (`#00000000`) stay transparent so blur layers never double-stack. 1px `border` dividers separate regions. macOS traffic lights sit at `[12, 16]`.
 - **Left sidebar** (268px wide, 44–480px resizable, `chrome` background):
   - **Brand header** (`46px`, draggable): Herdr's shipped `workspace-chrome`.
-  - **Spaces** (`weight: 1`, `min: 90px`): shipped `spaces` list.
+  - **Sidebar top** (`sidebar-top`, `weight: 1`, `min: 140px`): a `32px` tab bar (`sidebar-tabs`, `automations` mod with `{ "sidebarTabs": true }`) over a `stack` (`sidebar-stack`) of **Spaces** (`canopy-spaces`), **Bots** (`bots`) and **Automations** (`automations`).
+    - **Tab bar**: a `26px` segmented track (`surface`, `1px border`, `7px` radius) with three equal cells. Inactive cells show an icon only (layers, bot, zap; `13px`, `muted`). The active cell cross-fades (160ms) its icon to its label (`11.5px`, medium, `foreground`; `Auto` if `Automations` won't fit) under a `raised` pill that slides (`transition("left")`, 200ms ease-out). Automations badges sit absolutely on the cell corner: pulsing `working` dot while running, unread count (`accent`, or `blocked` when something needs you), `blocked` dot when paused. Below 160px it becomes a rail of icon buttons.
+    - **Spaces** (`canopy-spaces`): the shipped list with a new avatar. Shared `"space.avatar"` picks how every space is shown: `icon-color` (default, white icon on an `18px` colored tile, `5px` radius), `icon` (the icon's outline in the space's color, no tile), `color` (a `10px` swatch), `letter` (the shipped letter tile). Clicking an avatar opens a `248×404` popup: live preview, a 4-way style switch, 14 color swatches in two rows of seven (shipped six + White; Amber, Red, Sky, Lime, Clay, Slate + Black), and a 48-icon Lucide grid (8 per row, arrows browse, Enter closes). White and Black get a `border` edge and dark/light ink so they stay visible.
+    - **Bots** (`bots`): every `hc` template with its live agent status, Start / Focus, open persona and memory, and the automations that use it.
+    - **Automations** (`automations`): inbox (unread results, `STATUS: nothing` runs auto-archive), each automation with enable toggle, next fire, last result, Run now and history, a runner power toggle and Pause all.
   - **Agents** (`weight: 1`, `min: 90px`, `jcode-agents`): Herdr's agents list (Priority or Grouped by space, collapsible groups, hover pin button, duration since state change, narrow rail below 160px) enhanced so `jcode` sessions display their animal emoji (e.g. `🦕`, `🐼`, `🐓`) and a tooltip with server icon/name, session name and title.
   - **Footer** (`69px`): shipped `workspace-chrome` (`{ "footer": true }`).
 - **Main work column** (right of sidebar):
@@ -39,16 +43,20 @@ A Ghostty-inspired frosted-glass upgrade to Herdr's main window built for runnin
 
 ## Built from
 
-- **Layout** `layouts/canopy.json`: clone of Herdr 0.1.16's `main` with `theme: "github-dark"`, `window_blur: true`, `terminal_opacity: 0.0`, `colors: { background: "#10121600", canvas: "#101216cc", chrome: "#10121600" }`, `terminal_padding: [14, 12]`, `pane.background: "#00000000"`, `pane.lone: true`, `agents` → `jcode-agents`, `tabs` → `canopy-tabs`, `panel-body` stack `[files, changes, trees]`, `status` → `canopy-status`, and `floating` `[keeper → session-keeper]`.
+- **Layout** `layouts/canopy.json`: clone of Herdr 0.1.16's `main` with `theme: "github-dark"`, `window_blur: true`, `terminal_opacity: 0.0`, `colors: { background: "#10121600", canvas: "#101216cc", chrome: "#10121600" }`, `terminal_padding: [14, 12]`, `pane.background: "#00000000"`, `pane.lone: true`, `spaces` → `sidebar-top` (tab bar + `sidebar-stack` of `canopy-spaces` / `bots` / `automations`), `agents` → `jcode-agents`, `tabs` → `canopy-tabs`, `panel-body` stack `[files, changes, trees]`, `status` → `canopy-status`, and `floating` `[keeper → session-keeper]`.
 - **Theme** `themes/github-dark.json`: Ghostty GitHub Dark palette (`#101216` background, `#c9d1d9` foreground, `#3b5070` selection, 16 ANSI colors).
 - **Keys** `keys.json`: `"cmd-shift-b": "mod.open:board"`, `"cmd-shift-t": "session-keeper.reopen"`.
-- **Shipped mods used**: `workspace-chrome` (brand + `{ footer: true }` + icons), `spaces`, `pane`, `files`, `changes`, `new-menu`, `menu`, `prompt`.
+- **Automations runner** `automations/runner.ts` (Bun): loads modules from `automations/modules/{triggers,actions,sinks}` (`schedule`, `agent` over `hc events`; `bot`, `command`; `inbox`, `notify`), reads automation Markdown files (frontmatter = triggers, precheck, action, target, guards, results; body = prompt), records runs in `data/automations/`, and labels run terminals `herdr.space` / `herdr.tab` / `herdr.run` so they appear as tabs. `lib/launchagent.ts` installs `dev.herdr.runner`.
+- **Shipped mods used**: `workspace-chrome` (brand + `{ footer: true }` + icons), `pane`, `files`, `changes`, `new-menu`, `menu`, `prompt`.
 - **Custom mods**:
   - `mods/canopy-tabs/` (`main.js`, `mod.json`, `win-*.svg`): cloned `tabs` adding the `trees` toggle when `panel-body` contains a `trees` block. Calls `tab.select`, `tab.move`, `tab.rename`, `tab.close`, `tab.next`, `tab.prev`, `layout.select`, `layout.show`, `layout.hide`, `window.*`.
   - `mods/canopy-status/` (`main.js`, `mod.json`): cloned `workspace-status` adding the Board button (`mod.open:board`) and Claude usage chip via `exec("jcode", ["usage", "--json"])`.
   - `mods/trees/` (`main.js`, `mod.json`, 15 SVG icons): worktrees + GitHub PR panel. Calls `exec("git", ...)`, `exec("gh", ...)`, `space.select`, `space.new`, `space.close`, `tab.close`, `pane.focus`, `pane.close`, `terminal.peek`, `terminal.kill`.
   - `mods/board/` (`main.js`, `mod.json`, `icons/*.svg`): full-screen kanban overlay storing state in shared `"board"`. Calls `space.select`, `tab.select`, `tab.close`, `openOverlay` (`prompt`).
   - `mods/jcode-agents/` (`main.js`, `mod.json`, `jcode-info.py`): cloned `agents` (supports `{ sortMenu: true }` popup) running `exec("python3", ["<appHome>/mods/jcode-agents/jcode-info.py", ...addrs])` which calls `hc get` and `ps`.
+  - `mods/automations/` (`main.js`, `sidebar-tabs.js`, `editor.js`, `utils.js`, `icons/`): Automations panel, sidebar tab bar, Markdown editor pane and toast bridge. Calls `layout.select`, `exec("bun", ...)`, `watchFolder`, `notify`.
+  - `mods/bots/` (`main.js`): bots list reading `hc templates --json` and `bots/<bot>/memory.md`.
+  - `mods/canopy-spaces/` (`main.js`, `look.js`, `icons/*.svg`): cloned `spaces` with the avatar styles and look popup (the same mod opened with props `{ look: spaceId }`). Palette: "Spaces: Show as …" (`canopy-spaces.style-<style>`). Stores shared `space.icons`, `space.colors`, `space.avatar`.
   - `mods/session-keeper/` (`main.js`, `mod.json`): background floating mod using `hc` (`get`, `send`), `herdr-app do`, `nextCommand()` (`reopen`), `fs/promises` (`<appHome>/session-keeper.json`), and `notify`.
 
 ## Watch out
@@ -63,11 +71,15 @@ A Ghostty-inspired frosted-glass upgrade to Herdr's main window built for runnin
   - `session-keeper` tracks local spaces only (remote spaces are skipped), keeps the last 20 closed tabs, and auto-resumes `claude` and `jcode` sessions.
   - `board` caps custom columns at 12 and uses solid opaque surfaces even over the translucent window.
   - `trees` fetches up to 100 PRs per repo and only polls while the panel is visible.
+- **Automations**: the runner needs `bun` and the LaunchAgent is macOS-only. A sleeping Mac runs nothing; missed fires catch up on wake within `grace`. Keep `chain_depth` low on `agent` triggers so a finished run can't retrigger itself forever. Example automations ship disabled and point at `~/code/my-repo`.
 - **Windows / Linux keys**: `keys.json` uses macOS `cmd-shift-b` / `cmd-shift-t`; rebind to `ctrl-shift-*` on Linux/Windows if preferred.
 
 ## Done when
 
-- `herdr-app check` passes on all six mods (`board`, `canopy-status`, `canopy-tabs`, `jcode-agents`, `session-keeper`, `trees`).
+- `herdr-app check` passes on all nine mods (`automations`, `board`, `bots`, `canopy-spaces`, `canopy-status`, `canopy-tabs`, `jcode-agents`, `session-keeper`, `trees`).
+- The sidebar tab bar shows icons with the active tab's name, the pill slides between tabs, and widths never change when a badge appears.
+- Clicking a space's avatar opens the look popup; picking an icon, color or style updates the list immediately.
+- Enabling an automation and pressing Run now opens a run tab and, once it finishes, an inbox entry.
 - Switching to `canopy` renders the frosted GitHub Dark translucent window (`window_blur: true`) with uniform opacity across sidebar, tabs, panes, and status bar.
 - Clicking **Trees** in the tab bar opens the right-hand worktrees panel showing the focused repo's checkouts, branch state, active agents, and PR pills (when `gh` is authenticated).
 - Pressing `⌘⇧B` (or clicking **Board** in the status bar) opens the kanban overlay with one card per tab, drag-and-drop between columns works, and renaming a card updates only its board alias.

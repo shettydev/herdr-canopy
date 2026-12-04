@@ -1,0 +1,23 @@
+{
+  "place": "none",
+  "palette": [
+    {
+      "title": "Automations: Open sidebar tab",
+      "command": "layout.select",
+      "args": { "stack": "sidebar-stack", "child": "automations" },
+      "words": "bots schedule cron inbox runner"
+    },
+    {
+      "title": "Bots: Open sidebar tab",
+      "command": "layout.select",
+      "args": { "stack": "sidebar-stack", "child": "bots" },
+      "words": "persona template memory agents"
+    },
+    {
+      "title": "Spaces: Open sidebar tab",
+      "command": "layout.select",
+      "args": { "stack": "sidebar-stack", "child": "spaces" },
+      "words": "workspaces folders"
+    }
+  ]
+}

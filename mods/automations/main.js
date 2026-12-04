@@ -1,0 +1,828 @@
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex } from "gpui-base";
+import { checking, notify, props, run, terminals, theme, watchFolder, window } from "herdr";
+import { SidebarTabsController } from "./sidebar-tabs.js";
+import { FileEditorController } from "./editor.js";
+import {
+  CHROME_ICON,
+  ICON,
+  countdown,
+  createStarterAutomation,
+  dataDir,
+  describeTriggers,
+  formatDuration,
+  isNarrow,
+  isRunnerAlive,
+  openFileInPane,
+  outcomeMeta,
+  readRunnerState,
+  relativeTime,
+  runLaunchAgentCli,
+  sendRunnerCommand,
+  toggleAutomationEnabled,
+} from "./utils.js";
+
+export default class Automations extends View {
+  init(_props, cx) {
+    const p = props();
+    this.mode = p?.sidebarTabs ? "tabs" : p?.editFile ? "editor" : "panel";
+    if (this.mode === "tabs") {
+      this.tabs = new SidebarTabsController();
+      if (!checking()) this.tabs.init(cx);
+      return;
+    }
+    if (this.mode === "editor") {
+      this.editor = new FileEditorController(p.editFile, p.title);
+      if (!checking()) this.editor.init(cx);
+      return;
+    }
+
+    this.state = null;
+    this.loading = true;
+    this.expanded = new Set();
+    this.showArchived = false;
+    this.inboxFolded = false;
+    this.busyAction = null;
+    this.watch = null;
+
+    if (checking()) {
+      this.loading = false;
+      return;
+    }
+
+    this.refresh(cx);
+    this.startWatch(cx);
+    cx.timer.every(15_000, (cx) => {
+      if (window()?.visible === false) return;
+      this.refresh(cx);
+    });
+  }
+
+  async close() {
+    this.tabs?.close();
+    this.editor?.close();
+    this.watch?.cancel();
+  }
+
+  startWatch(cx) {
+    cx.spawn(async (cx) => {
+      for (;;) {
+        try {
+          this.watch = watchFolder(dataDir());
+          const changed = await this.watch;
+          if (!changed.length) break;
+          this.state = await readRunnerState();
+          this.loading = false;
+          cx.notify();
+        } catch {
+          await cx.sleep(3000);
+        }
+      }
+    });
+  }
+
+  refresh(cx) {
+    cx.spawn(async (cx) => {
+      this.state = await readRunnerState();
+      this.loading = false;
+      cx.notify();
+    });
+  }
+
+  doAsync(label, fn, cx) {
+    if (this.busyAction) return;
+    this.busyAction = label;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await fn();
+      } catch (e) {
+        notify({ title: "Automation action failed", body: String(e?.message ?? e), level: "error", timeout: 4000 });
+      } finally {
+        await cx.sleep(200);
+        this.state = await readRunnerState();
+        this.busyAction = null;
+        cx.notify();
+      }
+    });
+  }
+
+  focusOrOpenResult(item, liveSet, cx) {
+    if (item.runId && !item.read) {
+      sendRunnerCommand({ type: "mark-read", runId: item.runId }).catch(() => {});
+    }
+    if (item.terminal && liveSet.has(item.terminal)) {
+      run("pane.focus", { terminal: item.terminal });
+      return;
+    }
+    if (item.resultPath) {
+      openFileInPane(item.resultPath, `${item.automationName} · result`);
+      return;
+    }
+    notify({ title: item.automationName, body: item.summary || "No terminal or result file", level: "info", timeout: 3000 });
+    cx.notify();
+  }
+
+  iconBtn(id, iconPath, tooltip, active, tone, onClick) {
+    const t = theme();
+    return div()
+      .id(id)
+      .size(22)
+      .flex_none()
+      .flex()
+      .items_center()
+      .justify_center()
+      .rounded(5)
+      .cursor_pointer()
+      .text_color(active ? (tone || t.accent) : t.muted)
+      .when(active, (el) => el.bg((tone || t.accent) + "24"))
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(tooltip)
+      .on_click((e, cx) => {
+        cx.stop_propagation();
+        onClick(e, cx);
+      })
+      .child(svg(iconPath).size(12.5).flex_none());
+  }
+
+  renderInbox(t, liveSet, cx) {
+    const all = this.state?.inbox ?? [];
+    const activeItems = all.filter((i) => !i.archived);
+    const archivedItems = all.filter((i) => i.archived);
+    const unreadCount = activeItems.filter((i) => !i.read).length;
+    const shown = this.showArchived ? archivedItems.slice(0, 10) : activeItems.slice(0, 8);
+
+    return v_flex()
+      .flex_none()
+      .gap(2)
+      .pb(6)
+      .child(
+        h_flex()
+          .id("auto-inbox-head")
+          .h(26)
+          .px(8)
+          .gap(6)
+          .items_center()
+          .text_size(11)
+          .font_medium()
+          .text_color(t.dim)
+          .cursor_pointer()
+          .hover((s) => s.text_color(t.foreground))
+          .on_click((_e, cx) => {
+            this.inboxFolded = !this.inboxFolded;
+            cx.notify();
+          })
+          .child(svg(CHROME_ICON(this.inboxFolded ? "chevron-right" : "chevron-down")).size(11).flex_none())
+          .child("Inbox")
+          .when(unreadCount > 0, (el) =>
+            el.child(
+              div()
+                .px(5)
+                .h(15)
+                .rounded(4)
+                .flex()
+                .items_center()
+                .text_size(10)
+                .font_semibold()
+                .bg(t.accent + "26")
+                .text_color(t.accent)
+                .child(String(unreadCount)),
+            ),
+          )
+          .child(div().flex_1())
+          .when(archivedItems.length > 0 && !this.inboxFolded, (el) =>
+            el.child(
+              div()
+                .id("auto-toggle-archived")
+                .px(5)
+                .h(17)
+                .rounded(4)
+                .flex()
+                .items_center()
+                .text_size(10)
+                .text_color(this.showArchived ? t.foreground : t.dim)
+                .when(this.showArchived, (s) => s.bg(t.raised))
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Show auto-archived runs (including nothing to report)")
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  this.showArchived = !this.showArchived;
+                  cx.notify();
+                })
+                .child(this.showArchived ? `Active (${activeItems.length})` : `Archived (${archivedItems.length})`),
+            ),
+          ),
+      )
+      .when(!this.inboxFolded && shown.length === 0, (el) =>
+        el.child(
+          div()
+            .px(10)
+            .py(4)
+            .text_size(11.5)
+            .text_color(t.dim)
+            .child(this.showArchived ? "No archived runs yet" : "All caught up"),
+        ),
+      )
+      .when(!this.inboxFolded && shown.length > 0, (el) =>
+        el.children(
+          shown.map((item) => {
+            const meta = outcomeMeta(t, item.status);
+            const live = Boolean(item.terminal && liveSet.has(item.terminal));
+            return v_flex()
+              .id(`inbox-${item.runId}`)
+              .px(8)
+              .py(6)
+              .gap(3)
+              .rounded(8)
+              .cursor_pointer()
+              .bg(item.read || item.archived ? t.chrome : t.surface)
+              .border_1()
+              .border_color(item.status === "needs-you" && !item.archived ? t.blocked + "55" : t.border)
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.focusOrOpenResult(item, liveSet, cx))
+              .child(
+                h_flex()
+                  .gap(5)
+                  .items_center()
+                  .child(
+                    div()
+                      .px(4)
+                      .h(15)
+                      .rounded(4)
+                      .flex()
+                      .items_center()
+                      .text_size(9.5)
+                      .font_semibold()
+                      .bg(meta.color + "24")
+                      .text_color(meta.color)
+                      .child(meta.label),
+                  )
+                  .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(item.automationName))
+                  .child(div().flex_none().text_size(10.5).text_color(t.dim).child(relativeTime(item.finishedAt)))
+                  .child(
+                    this.iconBtn(
+                      `inbox-arch-${item.runId}`,
+                      CHROME_ICON(item.archived ? "chevron-left" : "x"),
+                      item.archived ? "Restore to inbox" : "Archive",
+                      false,
+                      null,
+                      (_e, cx) =>
+                        this.doAsync(
+                          "archive",
+                          () => sendRunnerCommand({ type: item.archived ? "unarchive-inbox" : "archive-inbox", runId: item.runId }),
+                          cx,
+                        ),
+                    ),
+                  ),
+              )
+              .child(
+                div()
+                  .text_size(11.5)
+                  .text_color(t.muted)
+                  .truncate()
+                  .child(item.summary || "Completed"),
+              )
+              .when(live || Boolean(item.branch), (el) =>
+                el.child(
+                  h_flex()
+                    .gap(6)
+                    .items_center()
+                    .text_size(10)
+                    .text_color(t.dim)
+                    .when(live, (s) => s.child(div().text_color(t.accent).child("● Live tab")))
+                    .when(Boolean(item.branch), (s) => s.child(div().truncate().child(item.branch))),
+                ),
+              );
+          }),
+        ),
+      );
+  }
+
+  renderAutomationRow(auto, t, liveSet, cx) {
+    const running = auto.runningRun;
+    const isExpanded = this.expanded.has(auto.id);
+    const lastStatus = auto.lastRun?.outcome?.status ?? null;
+    const lastMeta = outcomeMeta(t, lastStatus);
+    const triggerSummary = describeTriggers(auto.triggers);
+    const nextText = auto.nextFireAt ? countdown(auto.nextFireAt) : "";
+    const subline = auto.parseError
+      ? `Parse error: ${auto.parseError}`
+      : running
+        ? `Running · ${relativeTime(running.startedAt)}`
+        : [triggerSummary, nextText].filter(Boolean).join(" · ");
+
+    const statusGlyph = running
+      ? svg(CHROME_ICON("spinner")).size(12).flex_none().text_color(t.working).spin(900)
+      : auto.parseError
+        ? div().size(7).rounded_full().flex_none().bg(t.blocked)
+        : lastStatus === "nothing" || !lastStatus
+          ? div().size(7).rounded_full().flex_none().border(1.5).border_color(auto.enabled ? t.muted : t.dim)
+          : div().size(7).rounded_full().flex_none().bg(lastMeta.color);
+
+    return v_flex()
+      .flex_none()
+      .gap(2)
+      .child(
+        h_flex()
+          .id(`auto-row-${auto.id}`)
+          .px(8)
+          .py(6)
+          .gap(7)
+          .rounded(8)
+          .items_center()
+          .cursor_pointer()
+          .when(Boolean(running), (el) => el.bg(t.selected))
+          .when(!running && isExpanded, (el) => el.bg(t.surface))
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            if (running?.terminal && liveSet.has(running.terminal)) {
+              run("pane.focus", { terminal: running.terminal });
+              return;
+            }
+            if (this.expanded.has(auto.id)) this.expanded.delete(auto.id);
+            else this.expanded.add(auto.id);
+            cx.notify();
+          })
+          .child(
+            div()
+              .w(14)
+              .flex_none()
+              .flex()
+              .items_center()
+              .justify_center()
+              .tooltip(running ? "Running — click to focus tab" : lastStatus ? `Last run: ${lastMeta.label}` : "No runs yet")
+              .child(statusGlyph),
+          )
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(1)
+              .child(
+                div()
+                  .truncate()
+                  .text_size(12.5)
+                  .font_medium()
+                  .text_color(auto.enabled || running ? t.foreground : t.muted)
+                  .child(auto.name),
+              )
+              .child(
+                div()
+                  .truncate()
+                  .text_size(10.5)
+                  .text_color(auto.parseError ? t.blocked : running ? t.working : t.muted)
+                  .child(subline),
+              ),
+          )
+          .child(
+            running
+              ? this.iconBtn(`auto-stop-${auto.id}`, ICON("stop"), "Stop run", true, t.blocked, (_e, cx) =>
+                  this.doAsync("stop", () => sendRunnerCommand({ type: "kill-run", runId: running.id }), cx),
+                )
+              : this.iconBtn(`auto-run-${auto.id}`, ICON("play"), "Run now", false, null, (_e, cx) =>
+                  this.doAsync("run-now", () => sendRunnerCommand({ type: "run-now", automationId: auto.id }), cx),
+                ),
+          )
+          .child(
+            // Compact accessible toggle switch
+            h_flex()
+              .id(`auto-toggle-${auto.id}`)
+              .w(26)
+              .h(14)
+              .px(2)
+              .rounded_full()
+              .flex_none()
+              .items_center()
+              .cursor_pointer()
+              .bg(auto.enabled ? t.accent : t.raised)
+              .border_1()
+              .border_color(auto.enabled ? t.accent : t.input)
+              .justify_start()
+              .when(auto.enabled, (el) => el.justify_end())
+              .tooltip(auto.enabled ? "Disable automation" : "Enable automation")
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.doAsync("toggle", () => toggleAutomationEnabled(auto.file, !auto.enabled), cx);
+              })
+              .child(div().size(9).rounded_full().bg(auto.enabled ? t.accent_foreground : t.muted)),
+          ),
+      )
+      .when(isExpanded, (el) => el.child(this.renderAutomationDetails(auto, t, liveSet, cx)));
+  }
+
+  renderAutomationDetails(auto, t, liveSet, cx) {
+    const runs = (auto.recentRuns ?? []).slice(0, 5);
+    const botName = auto.action?.cfg?.bot;
+    const wt = auto.target?.worktree;
+    const guards = [
+      auto.guards?.cooldown ? `cooldown ${auto.guards.cooldown}` : null,
+      auto.guards?.max_per_day ? `max ${auto.guards.max_per_day}/day` : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+    return v_flex()
+      .mx(6)
+      .mb(4)
+      .p(8)
+      .gap(6)
+      .rounded(8)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .gap(5)
+          .items_center()
+          .child(
+            h_flex()
+              .id(`auto-edit-${auto.id}`)
+              .h(22)
+              .px(7)
+              .gap(5)
+              .rounded(5)
+              .bg(t.raised)
+              .text_size(11)
+              .text_color(t.foreground)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click(() => openFileInPane(auto.file, `${auto.id}.md`))
+              .child(svg(CHROME_ICON("square-pen")).size(11))
+              .child("Edit file"),
+          )
+          .child(
+            h_flex()
+              .id(`auto-run2-${auto.id}`)
+              .h(22)
+              .px(7)
+              .gap(5)
+              .rounded(5)
+              .bg(t.raised)
+              .text_size(11)
+              .text_color(t.foreground)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) =>
+                this.doAsync("run-now", () => sendRunnerCommand({ type: "run-now", automationId: auto.id }), cx),
+              )
+              .child(svg(ICON("play")).size(10))
+              .child("Run now"),
+          ),
+      )
+      .child(
+        v_flex()
+          .gap(2)
+          .text_size(10.5)
+          .text_color(t.dim)
+          .when(Boolean(botName), (s) => s.child(`Bot: ${botName}${auto.action?.cfg?.session ? ` (${auto.action.cfg.session})` : ""}`))
+          .when(Boolean(auto.target?.folder), (s) => s.child(`Target: ${auto.target.folder}${wt === "per-run" ? " · worktree" : ""}`))
+          .when(Boolean(guards), (s) => s.child(`Guards: ${guards}`)),
+      )
+      .child(
+        v_flex()
+          .gap(2)
+          .child(div().text_size(10.5).font_medium().text_color(t.muted).child("Recent runs"))
+          .when(runs.length === 0, (s) => s.child(div().text_size(11).text_color(t.dim).child("No runs yet")))
+          .when(runs.length > 0, (s) =>
+            s.children(
+              runs.map((r) => {
+                const st = r.state === "running" ? null : outcomeMeta(t, r.outcome?.status);
+                const dur = r.finishedAt && r.startedAt ? formatDuration(r.finishedAt - r.startedAt) : "";
+                const live = Boolean(r.terminal && liveSet.has(r.terminal));
+                return h_flex()
+                  .id(`run-hist-${r.id}`)
+                  .h(24)
+                  .px(6)
+                  .gap(6)
+                  .rounded(5)
+                  .items_center()
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
+                  .on_click((_e, cx) =>
+                    this.focusOrOpenResult(
+                      {
+                        runId: r.id,
+                        automationName: auto.name,
+                        terminal: r.terminal,
+                        resultPath: r.resultPath,
+                        summary: r.outcome?.summary,
+                        read: true,
+                      },
+                      liveSet,
+                      cx,
+                    ),
+                  )
+                  .child(
+                    r.state === "running"
+                      ? svg(CHROME_ICON("spinner")).size(10).flex_none().text_color(t.working).spin(900)
+                      : div().size(6).rounded_full().flex_none().bg(st.color),
+                  )
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .truncate()
+                      .text_size(11)
+                      .text_color(t.foreground)
+                      .child(r.state === "running" ? "Running…" : r.outcome?.summary || st.label),
+                  )
+                  .when(live, (el) => el.child(div().text_size(9.5).text_color(t.accent).child("tab")))
+                  .child(div().flex_none().text_size(10).text_color(t.dim).child(dur || relativeTime(r.startedAt)));
+              }),
+            ),
+          ),
+      );
+  }
+
+  renderCollapsed(t, alive, paused, runningCount, unreadCount, cx) {
+    return v_flex()
+      .size_full()
+      .min_h(0)
+      .bg(t.chrome)
+      .py(6)
+      .gap(6)
+      .items_center()
+      .child(
+        div()
+          .id("auto-rail-status")
+          .w(32)
+          .h(26)
+          .rounded(6)
+          .flex()
+          .items_center()
+          .justify_center()
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .tooltip(
+            !alive
+              ? "Runner offline — click to start"
+              : paused
+                ? "Automations paused — click to resume"
+                : runningCount > 0
+                  ? `${runningCount} running`
+                  : `${unreadCount} unread in inbox`,
+          )
+          .on_click((_e, cx) => {
+            if (!alive) this.doAsync("start", () => runLaunchAgentCli("start"), cx);
+            else if (paused) this.doAsync("resume", () => sendRunnerCommand({ type: "resume-all" }), cx);
+            else run("layout.resize", { id: "sidebar", px: 268 });
+          })
+          .child(
+            runningCount > 0
+              ? svg(CHROME_ICON("spinner")).size(13).text_color(t.working).spin(900)
+              : div().size(8).rounded_full().bg(!alive ? t.dim : paused ? t.blocked : unreadCount > 0 ? t.accent : t.ansi2),
+          ),
+      )
+      .when(unreadCount > 0, (el) =>
+        el.child(
+          div()
+            .id("auto-rail-unread")
+            .w(32)
+            .h(22)
+            .rounded(6)
+            .bg(t.accent + "24")
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(10.5)
+            .font_semibold()
+            .text_color(t.accent)
+            .tooltip(`${unreadCount} unread inbox results`)
+            .on_click(() => run("layout.resize", { id: "sidebar", px: 268 }))
+            .child(String(unreadCount)),
+        ),
+      )
+      .child(
+        this.iconBtn("auto-rail-new", CHROME_ICON("plus"), "New automation", false, null, (_e, cx) =>
+          this.doAsync("new", () => createStarterAutomation(), cx),
+        ),
+      );
+  }
+
+  render(cx) {
+    if (this.mode === "tabs") return this.tabs.render(cx);
+    if (this.mode === "editor") return this.editor.render(cx);
+
+    const t = theme();
+    const collapsed = isNarrow();
+    const liveSet = new Set(terminals().filter((x) => x.state === "live").map((x) => x.address));
+    const alive = isRunnerAlive(this.state);
+    const paused = Boolean(this.state?.paused);
+    const laInstalled = Boolean(this.state?.launchAgent?.installed);
+    const automations = this.state?.automations ?? [];
+    const runningCount = (this.state?.running ?? []).length;
+    const unreadCount = (this.state?.inbox ?? []).filter((i) => !i.archived && !i.read).length;
+
+    if (collapsed) {
+      return this.renderCollapsed(t, alive, paused, runningCount, unreadCount, cx);
+    }
+
+    return v_flex()
+      .size_full()
+      .min_h(0)
+      .bg(t.chrome)
+      .text_size(13)
+      .child(
+        h_flex()
+          .h(31)
+          .pl(14)
+          .pr(8)
+          .gap(4)
+          .flex_none()
+          .items_center()
+          .child(
+            div()
+              .size(6)
+              .rounded_full()
+              .flex_none()
+              .bg(!alive ? t.dim : paused ? t.blocked : t.ansi2)
+              .tooltip(
+                !alive
+                  ? "Runner offline"
+                  : paused
+                    ? `Runner paused (PID ${this.state.pid})`
+                    : `Runner active (${this.state.mode} · PID ${this.state.pid})`,
+              ),
+          )
+          .child(div().pl(3).flex_1().truncate().text_size(11.5).font_medium().text_color(t.dim).child("Automations"))
+          .child(
+            this.iconBtn(
+              "auto-bg-toggle",
+              ICON("power"),
+              laInstalled
+                ? "Run when Herdr is closed: ON (LaunchAgent installed) — click to disable"
+                : "Run when Herdr is closed: OFF — click to install LaunchAgent",
+              laInstalled,
+              t.accent,
+              (_e, cx) =>
+                this.doAsync(
+                  "launchagent",
+                  async () => {
+                    const res = await runLaunchAgentCli(laInstalled ? "remove" : "install");
+                    notify({
+                      title: laInstalled ? "Background LaunchAgent removed" : "Run when Herdr is closed: ON",
+                      body: res.error || (laInstalled ? "Runner now stops when you quit Herdr" : "dev.herdr.runner LaunchAgent installed"),
+                      level: res.error ? "error" : "success",
+                      timeout: 3500,
+                    });
+                  },
+                  cx,
+                ),
+            ),
+          )
+          .child(
+            this.iconBtn(
+              "auto-pause-all",
+              ICON(paused ? "play" : "pause"),
+              paused ? "Resume all automations" : "Pause all automations & stop running tasks",
+              paused,
+              t.blocked,
+              (_e, cx) =>
+                this.doAsync("pause", () => sendRunnerCommand({ type: paused ? "resume-all" : "pause-all" }), cx),
+            ),
+          )
+          .child(
+            this.iconBtn("auto-new", CHROME_ICON("plus"), "New automation file", false, null, (_e, cx) =>
+              this.doAsync("new", () => createStarterAutomation(), cx),
+            ),
+          ),
+      )
+      .when(!this.loading && !alive, (el) =>
+        el.child(
+          h_flex()
+            .mx(8)
+            .mb(6)
+            .px(8)
+            .py(6)
+            .gap(6)
+            .rounded(7)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border)
+            .items_center()
+            .child(div().flex_1().text_size(11).text_color(t.muted).child("Runner is stopped"))
+            .child(
+              div()
+                .id("auto-start-runner")
+                .px(7)
+                .h(20)
+                .rounded(5)
+                .bg(t.accent)
+                .text_color(t.accent_foreground)
+                .flex()
+                .items_center()
+                .text_size(10.5)
+                .font_medium()
+                .cursor_pointer()
+                .on_click((_e, cx) => this.doAsync("start", () => runLaunchAgentCli("start"), cx))
+                .child(this.busyAction === "start" ? "Starting…" : "Start"),
+            ),
+        ),
+      )
+      .when(alive && paused, (el) =>
+        el.child(
+          h_flex()
+            .mx(8)
+            .mb(6)
+            .px(8)
+            .py(5)
+            .gap(6)
+            .rounded(7)
+            .bg(t.blocked + "1c")
+            .border_1()
+            .border_color(t.blocked + "44")
+            .items_center()
+            .child(div().flex_1().text_size(11).font_medium().text_color(t.blocked).child("All automations paused"))
+            .child(
+              div()
+                .id("auto-resume-banner")
+                .px(7)
+                .h(20)
+                .rounded(5)
+                .bg(t.raised)
+                .text_color(t.foreground)
+                .flex()
+                .items_center()
+                .text_size(10.5)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => this.doAsync("resume", () => sendRunnerCommand({ type: "resume-all" }), cx))
+                .child("Resume"),
+            ),
+        ),
+      )
+      .child(
+        v_flex()
+          .id("auto-scroll")
+          .flex_1()
+          .min_h(0)
+          .px(6)
+          .pb(12)
+          .gap(2)
+          .overflow_y_scrollbar()
+          .mode("always")
+          .when(this.loading, (el) =>
+            el.child(div().px(10).py(8).text_size(11.5).text_color(t.dim).child("Loading automations…")),
+          )
+          .when(!this.loading, (el) =>
+            el
+              .child(this.renderInbox(t, liveSet, cx))
+              .child(
+                h_flex()
+                  .h(24)
+                  .px(8)
+                  .gap(6)
+                  .items_center()
+                  .text_size(11)
+                  .font_medium()
+                  .text_color(t.dim)
+                  .child("Rules")
+                  .child(div().text_color(t.dim).child(String(automations.length)))
+                  .when(runningCount > 0, (s) =>
+                    s.child(div().text_color(t.working).child(`· ${runningCount} running`)),
+                  ),
+              )
+              .when(automations.length === 0, (s) =>
+                s.child(
+                  v_flex()
+                    .mx(4)
+                    .mt(4)
+                    .p(10)
+                    .gap(6)
+                    .rounded(8)
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(div().text_size(12).font_medium().text_color(t.foreground).child("No automations yet"))
+                    .child(
+                      div()
+                        .text_size(11)
+                        .text_color(t.dim)
+                        .child("Automations live as Markdown files in ~/.config/herdr-app/automations/."),
+                    )
+                    .child(
+                      div()
+                        .id("auto-empty-create")
+                        .self_start()
+                        .px(8)
+                        .h(24)
+                        .rounded(6)
+                        .bg(t.accent)
+                        .text_color(t.accent_foreground)
+                        .flex()
+                        .items_center()
+                        .text_size(11.5)
+                        .font_medium()
+                        .cursor_pointer()
+                        .on_click((_e, cx) => this.doAsync("new", () => createStarterAutomation(), cx))
+                        .child("Create starter"),
+                    ),
+                ),
+              )
+              .when(automations.length > 0, (s) =>
+                s.children(automations.map((auto) => this.renderAutomationRow(auto, t, liveSet, cx))),
+              ),
+          ),
+      );
+  }
+}

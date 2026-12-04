@@ -1,0 +1,221 @@
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import type { Logger, RunRecord, RunnerConfig, StateStorage } from "./types.ts";
+
+export const DEFAULT_CONFIG: RunnerConfig = {
+  paused: false,
+  maxConcurrency: 2,
+  keepTabs: 15,
+};
+
+export interface InboxState {
+  read: Record<string, number>;
+  archived: Record<string, number>;
+}
+
+export interface RunnerNotification {
+  id: string;
+  at: number;
+  title: string;
+  body: string;
+  level: "info" | "success" | "warning" | "error";
+  terminal?: string | null;
+  runId?: string;
+  automationId?: string;
+}
+
+export interface UiCommand {
+  id: string;
+  at: number;
+  type:
+    | "run-now"
+    | "pause-all"
+    | "resume-all"
+    | "kill-run"
+    | "reload"
+    | "mark-read"
+    | "archive-inbox"
+    | "unarchive-inbox"
+    | "set-config";
+  automationId?: string;
+  runId?: string;
+  config?: Partial<RunnerConfig>;
+}
+
+export class AutomationStore {
+  readonly dataDir: string;
+  readonly runsFile: string;
+  readonly configFile: string;
+  readonly inboxStateFile: string;
+  readonly stateFile: string;
+  readonly commandsFile: string;
+  readonly notificationsFile: string;
+  readonly kvDir: string;
+  readonly runsDir: string;
+  readonly pidFile: string;
+  readonly logFile: string;
+
+  constructor(dataDir: string) {
+    this.dataDir = dataDir;
+    this.runsFile = path.join(dataDir, "runs.jsonl");
+    this.configFile = path.join(dataDir, "config.json");
+    this.inboxStateFile = path.join(dataDir, "inbox-state.json");
+    this.stateFile = path.join(dataDir, "state.json");
+    this.commandsFile = path.join(dataDir, "commands.jsonl");
+    this.notificationsFile = path.join(dataDir, "notifications.jsonl");
+    this.kvDir = path.join(dataDir, "kv");
+    this.runsDir = path.join(dataDir, "runs");
+    this.pidFile = path.join(dataDir, "runner.pid");
+    this.logFile = path.join(dataDir, "runner.log");
+  }
+
+  async init(): Promise<void> {
+    await fs.mkdir(this.dataDir, { recursive: true });
+    await fs.mkdir(this.kvDir, { recursive: true });
+    await fs.mkdir(this.runsDir, { recursive: true });
+  }
+
+  createLogger(scope: string): Logger {
+    const write = (level: string, msg: string, meta?: Record<string, unknown>) => {
+      const line = JSON.stringify({
+        ts: new Date().toISOString(),
+        level,
+        scope,
+        msg,
+        ...(meta ? { meta } : {}),
+      });
+      console.log(line);
+      fs.appendFile(this.logFile, line + "\n").catch(() => {});
+    };
+    return {
+      info: (msg, meta) => write("info", msg, meta),
+      warn: (msg, meta) => write("warn", msg, meta),
+      error: (msg, meta) => write("error", msg, meta),
+    };
+  }
+
+  createStateStorage(namespace: string): StateStorage {
+    const safeNs = namespace.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const file = path.join(this.kvDir, `${safeNs}.json`);
+    const readMap = async (): Promise<Record<string, unknown>> => {
+      try {
+        return JSON.parse(await fs.readFile(file, "utf8"));
+      } catch {
+        return {};
+      }
+    };
+    const writeMap = async (m: Record<string, unknown>) => {
+      const tmp = `${file}.tmp.${Date.now()}`;
+      await fs.writeFile(tmp, JSON.stringify(m, null, 2), "utf8");
+      await fs.rename(tmp, file);
+    };
+    return {
+      async get<T = unknown>(key: string): Promise<T | null> {
+        const m = await readMap();
+        return (key in m ? (m[key] as T) : null);
+      },
+      async set(key: string, value: unknown): Promise<void> {
+        const m = await readMap();
+        m[key] = value;
+        await writeMap(m);
+      },
+      async delete(key: string): Promise<void> {
+        const m = await readMap();
+        delete m[key];
+        await writeMap(m);
+      },
+    };
+  }
+
+  async readConfig(): Promise<RunnerConfig> {
+    try {
+      const raw = JSON.parse(await fs.readFile(this.configFile, "utf8"));
+      return { ...DEFAULT_CONFIG, ...raw };
+    } catch {
+      await this.writeConfig(DEFAULT_CONFIG);
+      return { ...DEFAULT_CONFIG };
+    }
+  }
+
+  async writeConfig(cfg: RunnerConfig): Promise<void> {
+    const tmp = `${this.configFile}.tmp.${Date.now()}`;
+    await fs.writeFile(tmp, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+    await fs.rename(tmp, this.configFile);
+  }
+
+  async readInboxState(): Promise<InboxState> {
+    try {
+      const raw = JSON.parse(await fs.readFile(this.inboxStateFile, "utf8"));
+      return {
+        read: raw?.read && typeof raw.read === "object" ? raw.read : {},
+        archived: raw?.archived && typeof raw.archived === "object" ? raw.archived : {},
+      };
+    } catch {
+      return { read: {}, archived: {} };
+    }
+  }
+
+  async writeInboxState(st: InboxState): Promise<void> {
+    const tmp = `${this.inboxStateFile}.tmp.${Date.now()}`;
+    await fs.writeFile(tmp, JSON.stringify(st, null, 2) + "\n", "utf8");
+    await fs.rename(tmp, this.inboxStateFile);
+  }
+
+  async appendRun(record: RunRecord): Promise<void> {
+    await fs.appendFile(this.runsFile, JSON.stringify(record) + "\n", "utf8");
+  }
+
+  // Loads recent run records (deduplicating by run.id so the latest state wins)
+  async loadRuns(limit = 500): Promise<RunRecord[]> {
+    try {
+      const text = await fs.readFile(this.runsFile, "utf8");
+      const lines = text.split("\n").filter(Boolean);
+      const map = new Map<string, RunRecord>();
+      for (const line of lines) {
+        try {
+          const rec = JSON.parse(line) as RunRecord;
+          if (rec?.id) map.set(rec.id, rec);
+        } catch {}
+      }
+      return [...map.values()]
+        .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0))
+        .slice(0, limit);
+    } catch {
+      return [];
+    }
+  }
+
+  async appendNotification(n: RunnerNotification): Promise<void> {
+    await fs.appendFile(this.notificationsFile, JSON.stringify(n) + "\n", "utf8");
+  }
+
+  async consumeCommands(): Promise<UiCommand[]> {
+    try {
+      const text = await fs.readFile(this.commandsFile, "utf8");
+      if (!text.trim()) return [];
+      await fs.writeFile(this.commandsFile, "", "utf8");
+      const out: UiCommand[] = [];
+      for (const line of text.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          out.push(JSON.parse(line) as UiCommand);
+        } catch {}
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  async writeSnapshot(snapshot: Record<string, unknown>): Promise<void> {
+    const tmp = `${this.stateFile}.tmp.${Date.now()}`;
+    await fs.writeFile(tmp, JSON.stringify(snapshot, null, 2) + "\n", "utf8");
+    await fs.rename(tmp, this.stateFile);
+  }
+
+  async createRunDir(runId: string): Promise<string> {
+    const dir = path.join(this.runsDir, runId);
+    await fs.mkdir(dir, { recursive: true });
+    return dir;
+  }
+}

@@ -10,75 +10,41 @@
 //   and pane names are never touched. An empty name goes back to the tab's own name.
 // - Gear: rename, recolor, re-icon, reorder, add and delete statuses, and choose where new
 //   workspaces land. Filter: show all, only spaces with agents, or only ones that need you.
+// - Collapse a column (its header button, double-click its header, or C) into a thin rail that
+//   still shows its count and whether anything in it needs you, and still takes drops.
+// - Keyboard first: arrows (or hjkl) select a card, Enter opens it, Shift+arrows move it,
+//   1-9 send it to a status, A cycles through what needs you (blocked first). ? lists all keys.
+//   Enter in the search box opens the selected (or first) match.
 //
 // State (shared "board", persisted by Herdr):
-//   { statuses: [{id, name, icon, color}], landing, filter, hideEmpty,
+//   { statuses: [{id, name, icon, color}], landing, filter, hideEmpty, collapsed: [statusId],
 //     cards: { [tabId]: { status, alias?, pinned? } }, order: { [statusId]: [tabId] } }
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { spaces, panes, agents, theme, run, props, closeOverlay, openOverlay, shared, setShared, settings, checking } from "herdr";
+import {
+  ICONS, COLORS, DEFAULT_STATUSES, loadBoard, statusOf, columnIds, moveCard, toggleCollapsed,
+  locate, firstCard, step, neighbour, reorderTarget, urgency, attentionQueue, nextInQueue,
+} from "./logic.js";
+
+export { loadBoard, statusOf, columnIds, moveCard };
 
 const KEY = "board";
 const MAX_STATUSES = 12;
 const ic = (n) => `mods/board/icons/${n}.svg`;
-const ICONS = ["circle", "circle-dashed", "circle-half", "circle-alert", "circle-dot", "circle-check", "circle-check-filled", "circle-x"];
-const COLORS = ["#8b949e", "#e3b341", "#6ca4f8", "#56d364", "#db61a2", "#f78166", "#a371f7", "#39c5cf", "#c9a26d"];
-const DEFAULT_STATUSES = [
-  { id: "todo", name: "Todo", icon: "circle", color: "#8b949e" },
-  { id: "progress", name: "In progress", icon: "circle-alert", color: "#e3b341" },
-  { id: "review", name: "In review", icon: "circle-check", color: "#56d364" },
-  { id: "done", name: "Done", icon: "circle-check-filled", color: "#c9a26d" },
-];
 // Same avatar colors as the Spaces sidebar.
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 const RANK = { blocked: 0, done: 1, working: 2, idle: 3 };
 const DRAG_START_PX = 5;
-
-// ---------- state ----------
-
-export function loadBoard(raw) {
-  const b = raw && typeof raw === "object" ? raw : {};
-  const statuses = Array.isArray(b.statuses) && b.statuses.length
-    ? b.statuses.filter((s) => s && s.id).map((s) => ({ id: String(s.id), name: String(s.name ?? ""), icon: ICONS.includes(s.icon) ? s.icon : "circle", color: s.color || COLORS[0] }))
-    : DEFAULT_STATUSES.map((s) => ({ ...s }));
-  const ids = new Set(statuses.map((s) => s.id));
-  return {
-    statuses,
-    landing: ids.has(b.landing) ? b.landing : (ids.has("progress") ? "progress" : statuses[0].id),
-    filter: ["all", "agents", "attention"].includes(b.filter) ? b.filter : "all",
-    hideEmpty: Boolean(b.hideEmpty),
-    cards: b.cards && typeof b.cards === "object" ? b.cards : {},
-    order: b.order && typeof b.order === "object" ? b.order : {},
-  };
-}
-
-export function statusOf(b, id) {
-  const s = b.cards[id]?.status;
-  return b.statuses.some((x) => x.id === s) ? s : b.landing;
-}
-
-// Full (unfiltered) column order: saved order first, then cards it doesn't know, by space order.
-export function columnIds(b, list, status) {
-  const ord = b.order[status] ?? [];
-  const pos = new Map(ord.map((id, i) => [id, i]));
-  return list.filter((sp) => statusOf(b, sp.id) === status)
-    .map((sp, i) => ({ id: sp.id, k: pos.has(sp.id) ? pos.get(sp.id) : 1e6 + i }))
-    .sort((a, c) => a.k - c.k).map((x) => x.id);
-}
-
-// Moves `id` into `status`, before `beforeId` (null: at the end). Pure: returns the new board.
-export function moveCard(b, list, id, status, beforeId) {
-  const next = JSON.parse(JSON.stringify(b));
-  const from = statusOf(next, id);
-  const full = columnIds(next, list, status).filter((x) => x !== id);
-  const at = beforeId ? full.indexOf(beforeId) : -1;
-  full.splice(at < 0 ? full.length : at, 0, id);
-  next.cards[id] = { ...(next.cards[id] ?? {}), status };
-  next.order[status] = full;
-  if (from !== status) next.order[from] = columnIds(next, list, from).filter((x) => x !== id);
-  return next;
-}
+const RAIL_W = 44;
+const ARROWS = { left: "left", right: "right", up: "up", down: "down", h: "left", l: "right", k: "up", j: "down" };
+const SHORTCUTS = [
+  ["Navigate", [["← ↑ → ↓", "Select a card (or h j k l)"], ["↵", "Open the selected tab"], ["A", "Next tab that needs you (blocked first)"], ["/  ⌘F", "Search · ↵ opens the match"]]],
+  ["Move", [["⇧← ⇧→", "Move to the previous / next status"], ["⇧↑ ⇧↓", "Move up / down in its column"], ["1 – 9", "Send to status 1–9"]]],
+  ["Card", [["R", "Rename on board"], ["P", "Pin / unpin"], ["N", "New tab in this column"]]],
+  ["Columns", [["C", "Collapse / expand this column"], ["⇧C", "Expand every column"], ["Esc", "Back out · close board"]]],
+];
 
 // ---------- small helpers ----------
 
@@ -88,6 +54,8 @@ function solid(c, fallback) {
   if (c.length === 9) return parseInt(c.slice(7), 16) >= 0xf0 ? c : c.slice(0, 7);
   return c;
 }
+// A theme color as #rrggbb, so an alpha suffix can be appended to it.
+function hex6(c, fallback) { return typeof c === "string" && /^#[0-9a-f]{6}/i.test(c) ? c.slice(0, 7) : fallback; }
 const EMOJI = /^(?:\p{Extended_Pictographic}\uFE0F?(?:\u200D\p{Extended_Pictographic}\uFE0F?)*)/u;
 function initial(name) { return EMOJI.exec(name)?.[0] ?? ([...String(name)][0]?.toUpperCase() ?? "?"); }
 function ago(ms) {
@@ -149,8 +117,15 @@ export default class Board extends View {
     this.searchFocused = false;
     this.search.on("focus", (_e, cx) => { this.searchFocused = true; cx.notify(); });
     this.search.on("blur", (_e, cx) => { this.searchFocused = false; cx.notify(); });
+    this.search.on("submit", (_e, cx) => { this.openFromSearch(); cx.notify(); });
     this.clickToken = null;
     this.scrolls = Array.from({ length: MAX_STATUSES }, () => ScrollHandle.new());
+    this.colScroll = ScrollHandle.new();
+    this.sel = null;     // selected card id (keyboard)
+    this.kbd = false;    // show the selection ring once the keyboard has been used
+    this.reveal = null;  // card id to scroll into view on the next render
+    this.grid = [];      // [{ status, ids }] expanded columns on screen, for arrow keys
+    this.queue = [];     // ids that need you, blocked first
     this.press = null;   // pointer down on a card, not yet a drag
     this.drag = null;    // { id, from, gx, gy, w, px, py }
     this.target = null;  // { zone: "col", status, index } | { zone: "pin" }
@@ -172,6 +147,7 @@ export default class Board extends View {
 
   async close() {
     this.search?.release();
+    this.colScroll?.release();
     this.renaming?.input.release();
     for (const i of Object.values(this.nameInputs)) i.release();
   }
@@ -245,6 +221,81 @@ export default class Board extends View {
     const space = spaces().find((s) => s.active) ?? spaces()[0];
     this.pending = { status, at: Date.now(), known: new Set(buildItems().map((s) => s.id)) };
     openOverlay({ mod: "prompt", kind: "dialog", width: 420, props: { title: "New tab", hint: `A new terminal tab in ${space?.name ?? "this space"}, on the board in “${this.b.statuses.find((s) => s.id === status)?.name ?? ""}”. Leave empty to name it later.`, command: { name: "tab.new", args: { focus: false, ...(space ? { space: space.id } : {}) } } } });
+  }
+
+  // ----- columns -----
+
+  setCollapsed(status, on) { this.save(toggleCollapsed(this.b, status, on)); }
+  expandAll() { this.update((b) => { b.collapsed = []; }); }
+
+  // Folding the selected card's column hands the selection to the nearest open column.
+  collapseSelected() {
+    const sel = this.currentSel();
+    if (!sel) return;
+    const b = this.b, st = statusOf(b, sel);
+    const next = [step(this.grid, sel, "right"), step(this.grid, sel, "left")].find((x) => x && statusOf(b, x) !== st) ?? null;
+    this.setCollapsed(st, true);
+    this.select(next);
+  }
+
+  // ----- keyboard selection -----
+
+  select(id) { this.sel = id; this.kbd = true; this.reveal = id; }
+
+  // The selection if it is on screen in an open column, else null.
+  currentSel() { return locate(this.grid, this.sel) ? this.sel : null; }
+
+  // Where the first arrow press lands: what needs you, else the tab you're in, else the first card.
+  startSel() {
+    const shown = this.grid.flatMap((g) => g.ids);
+    return this.queue.find((id) => shown.includes(id)) ?? shown.find((id) => this.byId?.get(id)?.active) ?? firstCard(this.grid);
+  }
+
+  // The first press only shows the ring (on the clicked card, or a sensible start); later ones move it.
+  arrow(dir) {
+    const cur = this.currentSel();
+    if (cur && this.kbd) this.select(step(this.grid, cur, dir));
+    else this.select(cur ?? this.startSel());
+  }
+
+  jumpAttention() {
+    const id = nextInQueue(this.queue, this.sel);
+    if (!id) return;
+    const b = this.b, st = statusOf(b, id);
+    if (b.collapsed.includes(st)) this.setCollapsed(st, false);
+    this.select(id);
+  }
+
+  // Moves a card to the end of another status. Into a folded column, the selection stays behind.
+  sendTo(id, status, cx) {
+    const b = this.b;
+    if (!id || statusOf(b, id) === status) return;
+    const stay = b.collapsed.includes(status) ? neighbour(this.grid, id) : id;
+    this.save(moveCard(b, buildItems(), id, status, null));
+    this.flashCard(id, cx);
+    this.select(stay);
+  }
+
+  stepStatus(id, delta, cx) {
+    const sts = this.b.statuses;
+    const i = sts.findIndex((s) => s.id === statusOf(this.b, id));
+    const to = sts[i + delta];
+    if (to) this.sendTo(id, to.id, cx);
+  }
+
+  reorder(id, dir) {
+    const b = this.b, st = statusOf(b, id), list = buildItems();
+    const before = reorderTarget(this.visible[st] ?? [], columnIds(b, list, st), id, dir);
+    if (before === undefined) return;
+    this.save(moveCard(b, list, id, st, before));
+    this.select(id);
+  }
+
+  // Enter in the search box: open the selected match, else the first one on the board.
+  openFromSearch() {
+    const order = this.order ?? [];
+    const id = order.includes(this.sel) ? this.sel : (firstCard(this.grid) ?? order[0]);
+    if (id) this.open(id);
   }
 
   openPanel(which) {
@@ -324,6 +375,7 @@ export default class Board extends View {
     if (this.renaming?.id === id) return;
     this.justDropped = false;
     this.menu = null;
+    this.sel = id; // the keyboard carries on from the card you last touched
     const lp = e.local_position ?? { x: 12, y: 12 };
     const z = this.zoom();
     const w = Math.max(e.bounds?.width ?? 0, 260 * z);
@@ -438,6 +490,42 @@ export default class Board extends View {
     }
     if (this.renaming || this.panel === "settings") return;
     if (k === "cmd-f") { this.search.focus(); cx.stop_propagation(); return; }
+    const m = e.modifiers ?? {};
+    if (m.platform || m.control || m.alt) return;
+    const key = String(e.key ?? "").toLowerCase();
+    if (this.searchFocused) {
+      // Down leaves the search box for the results; everything else is typing.
+      if (key === "down") { this.focus.focus(); this.select(this.currentSel() ?? firstCard(this.grid)); cx.stop_propagation(); cx.notify(); }
+      return;
+    }
+    if (this.handleKey(key, e.key_char, m.shift, cx) === false) return;
+    cx.stop_propagation();
+    cx.notify();
+  }
+
+  // Returns false for keys the board doesn't use, so they keep going.
+  handleKey(key, char, shift, cx) {
+    const sel = this.currentSel();
+    const dir = ARROWS[key];
+    // Keys that move focus into an input wait a tick, so the key itself isn't typed into it.
+    const later = (fn) => cx.timer.after(16, (cx) => { fn(cx); cx.notify(); });
+    if (char === "?" || (shift && key === "/")) this.openPanel("keys");
+    else if (dir && shift && sel) {
+      if (dir === "left" || dir === "right") this.stepStatus(sel, dir === "left" ? -1 : 1, cx);
+      else this.reorder(sel, dir);
+    } else if (dir) this.arrow(dir);
+    else if (shift && key === "c") this.expandAll();
+    else if (shift) return false;
+    else if (key === "enter" || key === "o") { if (sel) this.open(sel); }
+    else if (key === "a") this.jumpAttention();
+    else if (key === "/") later(() => this.search.focus());
+    else if (/^[1-9]$/.test(key)) { const s = this.b.statuses[Number(key) - 1]; if (sel && s) this.sendTo(sel, s.id, cx); }
+    else if (key === "r" || key === "f2") { if (sel) later((cx) => this.startRename(sel, cx)); }
+    else if (key === "p") { if (sel) this.setPinned(sel, !this.b.cards[sel]?.pinned); }
+    else if (key === "n") { const st = sel ? statusOf(this.b, sel) : this.b.landing; later(() => this.newIn(st)); }
+    else if (key === "c") this.collapseSelected();
+    else return false;
+    return true;
   }
 
   // ----- render pieces -----
@@ -459,8 +547,23 @@ export default class Board extends View {
       .text_color(on ? c.fg : c.muted).when(on, (el) => el.bg(c.selected))
       .hover((s) => s.bg(c.hover).text_color(c.fg)).tooltip(tip)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { action(cx); cx.notify(); })
+      .on_click((_e, cx) => { cx.stop_propagation(); action(cx); cx.notify(); })
       .child(svg(ic(icon)).size(14));
+  }
+
+  // "3 need you": blocked or finished agents, across the board. Clicking (or A) jumps to the next.
+  needsChip(c) {
+    const n = this.queue.length;
+    if (!n) return div();
+    const blocked = urgency(this.agentsBy?.get(this.queue[0])) === 0;
+    const tone = hex6(blocked ? c.t.blocked : c.t.done, blocked ? "#f85149" : "#56d364");
+    return h_flex().id("needs-you").h(26).px(9).gap(6).flex_none().items_center().rounded(13).cursor_pointer()
+      .bg(tone + "1f").border_1().border_color(tone + "55").hover((s) => s.bg(tone + "33"))
+      .tooltip("Jump to the next tab that needs you (A)")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); this.jumpAttention(); this.focus.focus(); cx.notify(); })
+      .child(div().size(6).flex_none().rounded(3).bg(tone))
+      .child(div().text_size(11.5).font_medium().text_color(c.fg).child(`${n} need${n === 1 ? "s" : ""} you`));
   }
 
   header(c, total) {
@@ -473,8 +576,10 @@ export default class Board extends View {
         .child(svg(ic("search")).size(13).text_color(c.dim))
         .child(Input.new(this.search).flex_1().h(28).text_size(12.5).text_color(c.fg).bg("#00000000").border_0())
         .when(Boolean(this.query), (el) => el.child(this.iconButton(c, "search-clear", "x", "Clear search", () => { this.search.set_value(""); this.query = ""; }))))
+      .child(this.needsChip(c))
       .child(div().flex_1())
-      .child(div().text_size(11).text_color(c.dim).child("Drag cards between columns · double-click to rename"))
+      .child(div().text_size(11).text_color(c.dim).child("Drag or use the keyboard · ? for keys"))
+      .child(this.iconButton(c, "keys", "keyboard", "Keyboard shortcuts (?)", () => this.openPanel("keys"), this.panel === "keys"))
       .child(this.iconButton(c, "filter", "filter", "Filter", () => this.openPanel("filter"), this.panel === "filter" || this.b.filter !== "all" || this.b.hideEmpty))
       .child(this.iconButton(c, "settings", "settings", "Board settings", () => this.openPanel("settings"), this.panel === "settings"))
       .child(this.iconButton(c, "close", "x", "Close (Esc)", () => this.dismiss()));
@@ -523,11 +628,13 @@ export default class Board extends View {
       .border_1().border_color(over ? st.color + "88" : c.border)
       .when(tracking, (el) => el.on_window_mouse_move((e) => { this.rects.cols[st.id] = e.bounds; }))
       .child(div().h(2).flex_none().bg(st.color).opacity(over ? 1 : 0.85))
-      .child(h_flex().h(40).flex_none().pl(12).pr(6).gap(8).items_center().border_b(1).border_color(c.border)
+      .child(h_flex().id(`head-${st.id}`).h(40).flex_none().pl(12).pr(6).gap(8).items_center().border_b(1).border_color(c.border)
+        .on_click((e, cx) => { if (e.click_count === 2 && !this.drag) { this.setCollapsed(st.id, true); cx.notify(); } })
         .child(svg(ic(st.icon)).size(14).text_color(st.color))
         .child(div().min_w(0).truncate().text_size(12.5).font_semibold().text_color(c.fg).child(st.name || "Untitled"))
         .child(div().px(6).h(16).flex_none().flex().items_center().rounded(8).bg(c.field).text_size(10.5).text_color(c.muted).child(String(ids.length)))
         .child(div().flex_1())
+        .child(this.iconButton(c, `fold-${st.id}`, "fold", `Collapse ${st.name || "column"} (C)`, () => this.setCollapsed(st.id, true)))
         .child(this.iconButton(c, `add-${st.id}`, "plus", `New tab in ${st.name}`, () => this.newIn(st.id))))
       .child(v_flex().id(`body-${st.id}`).flex_1().min_h(0).p(6).gap(4).overflow_y_scrollbar().track_scroll(this.scrolls[si])
         .when(tracking, (el) => el.on_window_mouse_move((e) => { this.rects.bodies[st.id] = e.bounds; }))
@@ -538,6 +645,34 @@ export default class Board extends View {
         .when(ids.length > 0 && others.length === 0 && over, (el) => el.child(div().h(2).mx(4).rounded(1).bg(st.color)))
         .children(ids.map((id) => this.card(c, byId.get(id), st, agentsBy.get(id) ?? [], id === lineBefore ? "top" : (id === lineAfter ? "bottom" : null))))
         .child(div().h(24).flex_none()));
+  }
+
+  // A folded column: a thin rail with its icon, count, a needs-you dot and its name running down.
+  // It is still a drop target (cards land at its end); clicking it opens it again.
+  rail(c, st, ids, agentsBy) {
+    const t = this.target;
+    const over = t?.zone === "col" && t.status === st.id;
+    const tracking = Boolean(this.press);
+    const u = ids.reduce((best, id) => { const x = urgency(agentsBy.get(id)); return x != null && (best == null || x < best) ? x : best; }, null);
+    const working = u == null && ids.some((id) => (agentsBy.get(id) ?? []).some((a) => a.status === "working"));
+    const name = [...(st.name || "Untitled").toUpperCase()].slice(0, 18);
+    return v_flex().id(`col-${st.id}`).w(RAIL_W).flex_none().h_full().min_h(0).items_center().rounded(10).overflow_hidden()
+      .bg(over ? st.color + "14" : c.col)
+      .border_1().border_color(over ? st.color + "88" : c.border)
+      .when(!this.drag, (el) => el.cursor_pointer().hover((s) => s.bg(c.hover))
+        .tooltip(`${st.name || "Untitled"} · ${ids.length} — click to expand`))
+      .when(tracking, (el) => el.on_window_mouse_move((e) => { this.rects.cols[st.id] = e.bounds; }))
+      .on_click((_e, cx) => { if (this.drag || this.justDropped) return; this.setCollapsed(st.id, false); cx.notify(); })
+      .child(div().h(2).w_full().flex_none().bg(st.color).opacity(over ? 1 : 0.85))
+      .child(v_flex().pt(10).gap(8).items_center().flex_none()
+        .child(svg(ic("unfold")).size(12).text_color(c.dim))
+        .child(svg(ic(st.icon)).size(14).text_color(st.color))
+        .child(div().px(5).h(16).flex().items_center().rounded(8).bg(c.field).text_size(10.5).text_color(c.muted).child(String(ids.length)))
+        .when(u != null, (el) => el.child(div().size(7).rounded(4).bg(u === 0 ? c.t.blocked : c.t.done)))
+        .when(working, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).text_color(c.t.working).spin(900))))
+      .child(v_flex().pt(10).items_center().overflow_hidden()
+        .children(name.map((ch) => div().h(ch === " " ? 6 : 13).text_size(10.5).font_semibold().text_color(over ? st.color : c.muted).child(ch === " " ? "" : ch))))
+      .when(over, (el) => el.child(div().flex_1()).child(div().pb(12).text_size(10).text_color(st.color).child("Drop")));
   }
 
   leadIcon(c, sp) {
@@ -633,6 +768,7 @@ export default class Board extends View {
       .when(!isSource, (el) => el.border_color(sp.active ? c.border : "#00000000").bg(sp.active ? c.selected : "#00000000")
         .when(!this.drag, (x) => x.hover((s) => s.bg(c.hover)).cursor_pointer()))
       .when(isSource, (el) => el.border_dashed().border_color(st.color + "aa").bg(st.color + "0d").opacity(0.45))
+      .when(!isSource && this.kbd && this.sel === sp.id, (el) => el.border_color(c.accent).bg(sp.active ? c.selected : c.hover))
       .when(Boolean(this.press), (el) => el.on_window_mouse_move((e) => { this.rects.cards[sp.id] = e.bounds; }))
       .on_hover((h, cx) => { const next = h ? sp.id : (this.hover === sp.id ? null : this.hover); if (next !== this.hover) { this.hover = next; cx.notify(); } })
       .when(!renaming, (el) => el
@@ -700,14 +836,14 @@ export default class Board extends View {
       .bg(c.panel).border_1().border_color(c.border).shadow_xl()
       .on_mouse_down_out((_e, cx) => { this.menu = null; cx.notify(); })
       .child(item("m-open", "open", "Open tab", () => this.open(sp.id), { hint: "↵" }))
-      .child(item("m-rename", "pencil", "Rename on board", (cx) => this.startRename(sp.id, cx), { hint: "2× click" }))
+      .child(item("m-rename", "pencil", "Rename on board", (cx) => this.startRename(sp.id, cx), { hint: "R" }))
       .when(Boolean(card.alias), (el) => el.child(item("m-reset", "reset", `Use “${sp.name}”`, () => this.update((x) => { const k = { ...(x.cards[sp.id] ?? {}) }; delete k.alias; x.cards[sp.id] = k; }))))
-      .child(item("m-pin", card.pinned ? "pin-off" : "pin", card.pinned ? "Unpin" : "Pin", () => this.setPinned(sp.id, !card.pinned)))
+      .child(item("m-pin", card.pinned ? "pin-off" : "pin", card.pinned ? "Unpin" : "Pin", () => this.setPinned(sp.id, !card.pinned), { hint: "P" }))
       .child(div().h(1).my(4).bg(c.border))
       .child(div().px(8).pb(2).text_size(10.5).text_color(c.dim).child("Move to"))
-      .children(b.statuses.map((s) => item(`m-to-${s.id}`, s.icon, s.name || "Untitled", (cx) => {
+      .children(b.statuses.map((s, i) => item(`m-to-${s.id}`, s.icon, s.name || "Untitled", (cx) => {
         if (s.id !== cur) { this.save(moveCard(this.b, buildItems(), sp.id, s.id, null)); this.flashCard(sp.id, cx); }
-      }, { color: s.color, check: s.id === cur })));
+      }, { color: s.color, check: s.id === cur, hint: s.id !== cur && i < 9 ? String(i + 1) : null })));
   }
 
   filterPanel(c) {
@@ -727,6 +863,20 @@ export default class Board extends View {
       .child(opt("attention", "Needs you", "Blocked or finished while you were away"))
       .child(div().h(1).my(6).bg(c.border))
       .child(this.toggleRow(c, "hide-empty", "Hide empty columns", b.hideEmpty, () => this.update((x) => { x.hideEmpty = !x.hideEmpty; })));
+  }
+
+  keysPanel(c) {
+    const kbd = (k) => h_flex().w(92).flex_none().child(div().h(20).px(6).flex().items_center().rounded(5)
+      .bg(c.field).border_1().border_color(c.border).text_size(11).text_color(c.fg).child(k));
+    return v_flex().id("keys-panel").absolute().top(48).right(118).w(380).p(14).gap(12).rounded(12)
+      .bg(c.panel).border_1().border_color(c.border).shadow_xl()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(div().text_size(13).font_semibold().text_color(c.fg).child("Keyboard shortcuts"))
+      .children(SHORTCUTS.map(([title, rows]) => v_flex().gap(4)
+        .child(div().text_size(11).font_semibold().text_color(c.dim).child(title))
+        .children(rows.map(([k, label]) => h_flex().gap(10).items_center()
+          .child(kbd(k))
+          .child(div().flex_1().min_w(0).text_size(12).text_color(c.muted).child(label))))));
   }
 
   toggleRow(c, id, label, on, action) {
@@ -825,6 +975,16 @@ export default class Board extends View {
     return q.split(/\s+/).every((w) => hay.includes(w));
   }
 
+  // Scrolls the keyboard selection into view, across and down. Requests are consumed after layout.
+  revealCard(id, shownCols) {
+    this.reveal = null;
+    const k = shownCols.findIndex((x) => !x.folded && x.ids.includes(id));
+    if (k < 0) return;
+    const { si, ids } = shownCols[k];
+    this.scrolls[si]?.scroll_to_item(ids.indexOf(id));
+    this.colScroll.scroll_to_item(k);
+  }
+
   render() {
     const c = this.palette();
     const list = buildItems();
@@ -837,13 +997,20 @@ export default class Board extends View {
     const cols = b.statuses.map((st, si) => {
       const ids = columnIds(b, list, st.id).filter((id) => this.matches(byId.get(id), b, agentsBy.get(id) ?? []));
       this.visible[st.id] = ids;
-      return { st, si, ids };
+      return { st, si, ids, folded: b.collapsed.includes(st.id) };
     });
     const shownCols = b.hideEmpty && !this.drag ? cols.filter((x) => x.ids.length) : cols;
+    const openCols = shownCols.filter((x) => !x.folded);
+    this.byId = byId;
+    this.agentsBy = agentsBy;
+    this.grid = openCols.map((x) => ({ status: x.st.id, ids: x.ids }));
+    this.order = shownCols.flatMap((x) => x.ids);
+    this.queue = attentionQueue(this.order, agentsBy);
+    if (this.reveal) this.revealCard(this.reveal, shownCols);
     const pinned = list.filter((sp) => b.cards[sp.id]?.pinned && this.matches(sp, b, agentsBy.get(sp.id) ?? []));
     const gap = 12, pad = 16;
-    const avail = this.size.width - pad * 2 - gap * Math.max(0, shownCols.length - 1);
-    const width = Math.max(250, Math.floor(avail / Math.max(1, shownCols.length)));
+    const avail = this.size.width - pad * 2 - gap * Math.max(0, shownCols.length - 1) - RAIL_W * (shownCols.length - openCols.length);
+    const width = Math.max(250, Math.floor(avail / Math.max(1, openCols.length)));
 
     return v_flex().id("board-root").track_focus(this.focus).on_key_down((e, cx) => this.key(e, cx))
       .relative().size_full().rounded(14).overflow_hidden()
@@ -863,11 +1030,14 @@ export default class Board extends View {
         })
         .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
         .child(this.pinStrip(c, pinned, byId))
-        .child(div().id("board-cols").flex_1().min_h(0).mt(12).overflow_x_scrollbar()
-          .child(h_flex().h_full().px(pad).pb(pad).gap(gap)
-            .children(shownCols.map(({ st, si, ids }) => this.column(c, st, si, ids, byId, agentsBy, width))))))
+        // The columns are the scroll area's direct children, so the keyboard can scroll one into view.
+        .child(h_flex().id("board-cols").flex_1().min_h(0).mt(12).px(pad).pb(pad).gap(gap).overflow_x_scrollbar().track_scroll(this.colScroll)
+          .children(shownCols.map(({ st, si, ids, folded }) => folded
+            ? this.rail(c, st, ids, agentsBy)
+            : this.column(c, st, si, ids, byId, agentsBy, width)))))
       .when(Boolean(this.drag), (el) => el.child(this.ghost(c, byId, agentsBy)))
       .when(Boolean(this.menu), (el) => el.child(this.contextMenu(c)))
+      .when(this.panel === "keys", (el) => el.child(this.keysPanel(c)))
       .when(this.panel === "filter", (el) => el.child(this.filterPanel(c)))
       .when(this.panel === "settings", (el) => el.child(this.settingsPanel(c)));
   }

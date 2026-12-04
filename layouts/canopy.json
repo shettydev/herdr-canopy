@@ -26,15 +26,56 @@
           "type": "column",
           "children": [
             {
-              "id": "spaces",
-              "type": "block",
-              "content": {
-                "mod": "spaces"
-              },
+              "id": "sidebar-top",
+              "type": "column",
+              "resizable": false,
               "size": {
                 "weight": 1
               },
-              "min": 90
+              "min": 140,
+              "children": [
+                {
+                  "id": "sidebar-tabs",
+                  "type": "block",
+                  "content": {
+                    "mod": "automations",
+                    "props": {
+                      "sidebarTabs": true
+                    }
+                  },
+                  "size": {
+                    "px": 32
+                  }
+                },
+                {
+                  "id": "sidebar-stack",
+                  "type": "stack",
+                  "active": "spaces",
+                  "children": [
+                    {
+                      "id": "spaces",
+                      "type": "block",
+                      "content": {
+                        "mod": "canopy-spaces"
+                      }
+                    },
+                    {
+                      "id": "bots",
+                      "type": "block",
+                      "content": {
+                        "mod": "bots"
+                      }
+                    },
+                    {
+                      "id": "automations",
+                      "type": "block",
+                      "content": {
+                        "mod": "automations"
+                      }
+                    }
+                  ]
+                }
+              ]
             },
             {
               "id": "agents",

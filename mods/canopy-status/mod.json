@@ -5,6 +5,7 @@
     "version": "0.1.16"
   },
   "palette": [
-    { "title": "Show ports", "command": "canopy-status.ports", "words": "listening servers localhost network dev server" }
+    { "title": "Show ports", "command": "canopy-status.ports", "words": "listening servers localhost network dev server" },
+    { "title": "Show plan usage", "command": "canopy-status.usage", "words": "claude codex antigravity limits quota rate" }
   ]
 }

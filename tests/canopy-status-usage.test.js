@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseClaudeUsage, parseReset, ago, timeLeft } from "../mods/canopy-status/usage.js";
+import {
+  parseClaudeUsage, parseReset, ago, timeLeft,
+  parseCodexLimits, parseAgyUsage, parseProvider, windowLabel, meters, activeMeter,
+} from "../mods/canopy-status/usage.js";
 
 const MIN = 60_000;
 const NOW = Date.UTC(2026, 11, 5, 8, 19); // Dec 5, 8:19am UTC
@@ -65,6 +68,115 @@ describe("canopy-status usage: reset times", () => {
     assert.equal(parseReset("in 2d", NOW), NOW + 2 * 1440 * MIN);
     assert.equal(parseReset("soon", NOW), null);
     assert.equal(parseReset("Foo 5, 3pm", NOW), null);
+  });
+});
+
+// What `codex app-server` answers to account/rateLimits/read (codex-cli 0.174.0), trimmed.
+const window_ = (usedPercent, windowDurationMins, resetsAt) => ({ usedPercent, windowDurationMins, resetsAt });
+const CODEX = JSON.stringify({
+  id: 2,
+  result: {
+    ordinaryUsageAllowed: true,
+    rateLimits: { limitId: "codex", primary: window_(100, 300, 1796463874), secondary: window_(16, 10080, 1797003580), planType: "plus" },
+    rateLimitsByLimitId: {
+      codex: { limitId: "codex", primary: window_(100, 300, 1796463874), secondary: window_(16, 10080, 1797003580), planType: "plus" },
+      "gpt-x": { limitId: "gpt-x", limitName: "GPT-X", primary: window_(40, 300, 1796463000) },
+    },
+    rateLimitResetCredits: { availableCount: 1, credits: [] },
+  },
+});
+
+// What `agy usage --json` prints (Antigravity CLI 1.5.24), trimmed.
+const AGY = JSON.stringify({
+  status: "SUCCESS",
+  command: {
+    name: "usage",
+    data: {
+      groups: [
+        { name: "Gemini Models", buckets: [
+          { id: "gemini-weekly", window: "weekly", remaining_fraction: 0, reset_time: "2026-12-08T06:24:07Z" },
+          { id: "gemini-5h", window: "5h", disabled: true, remaining_fraction: 1, description: "You have hit your weekly limit, the 5-hour limit does not currently apply." },
+        ] },
+        { name: "Claude and GPT models", buckets: [
+          { id: "3p-weekly", window: "weekly", remaining_fraction: 0.10068568587303162, reset_time: "2026-12-08T06:19:41Z" },
+          { id: "3p-5h", window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+        ] },
+      ],
+    },
+  },
+});
+
+describe("canopy-status usage: codex app-server", () => {
+  it("reads the 5-hour and weekly windows, the plan, other limits and reset credits", () => {
+    assert.deepEqual(parseCodexLimits(`{"id":1,"result":{}}\n${CODEX}`), {
+      plan: "Plus",
+      windows: [
+        { label: "5h", pct: 100, resets_at: 1796463874000 },
+        { label: "7d", pct: 16, resets_at: 1797003580000 },
+      ],
+      extra: [{ name: "GPT-X 5h", label: "5h", pct: 40, resets_at: 1796463000000 }],
+      note: "1 free rate limit reset available in Codex",
+    });
+  });
+
+  it("explains an error, an API-key login and a missing answer", () => {
+    assert.equal(parseCodexLimits(JSON.stringify({ id: 2, error: { code: -32600, message: "usage unavailable" } })).error, "usage unavailable");
+    assert.match(parseCodexLimits(JSON.stringify({ id: 2, result: { rateLimits: { limitId: "codex" } } })).error, /no plan limits/);
+    assert.match(parseCodexLimits("").error, /didn't answer/);
+  });
+
+  it("names windows by their length", () => {
+    assert.deepEqual([300, 10080, 1440, 90, null].map(windowLabel), ["5h", "7d", "1d", "90m", "?"]);
+  });
+});
+
+describe("canopy-status usage: agy usage", () => {
+  it("reads each quota group, turning what's left into what's used", () => {
+    const { groups } = parseAgyUsage(AGY);
+    assert.deepEqual(groups.map((g) => [g.id, g.short]), [["gemini-models", "Gemini"], ["claude-and-gpt-models", "Claude and GPT"]]);
+    assert.deepEqual(groups[0].windows, [
+      { label: "5h", pct: 0, resets_at: null, paused: true },
+      { label: "7d", pct: 100, resets_at: Date.parse("2026-12-08T06:24:07Z") },
+    ], "the 5-hour window comes first, paused while the week is spent");
+    assert.equal(groups[0].note, "The 5-hour limit is paused for now", "short enough for the popover");
+    assert.match(groups[0].about, /does not currently apply/, "Antigravity's own explanation, for the tooltip");
+    assert.equal(groups[1].note, null);
+    assert.deepEqual(groups[1].windows[0], { label: "5h", pct: 0, resets_at: null }, "a reset at the epoch isn't a countdown");
+    assert.equal(groups[1].windows[1].pct, 89.9);
+  });
+
+  it("explains a failure", () => {
+    assert.equal(parseAgyUsage(JSON.stringify({ status: "ERROR", response: "Not signed in\nRun agy" })).error, "Not signed in");
+    assert.match(parseAgyUsage("oops").error, /unexpected/);
+    assert.match(parseAgyUsage(JSON.stringify({ status: "SUCCESS", command: { data: { groups: [] } } })).error, /no quota/);
+  });
+});
+
+describe("canopy-status usage: meters", () => {
+  const states = {
+    claude: { ...parseProvider("claude", SUBSCRIPTION, NOW), fetchedAt: NOW },
+    codex: { missing: true },
+    antigravity: { ...parseProvider("antigravity", AGY, NOW), fetchedAt: NOW },
+  };
+
+  it("lists one meter per agent and per Antigravity quota group, leaving out what isn't installed", () => {
+    const list = meters(states);
+    assert.deepEqual(list.map((m) => m.key), ["claude", "antigravity:gemini-models", "antigravity:claude-and-gpt-models"]);
+    assert.deepEqual(list[0].windows.map((w) => [w.label, w.pct]), [["5h", 47], ["7d", 78]]);
+    assert.deepEqual(list[0].extra, [{ name: "Fable week", pct: 43, resets_at: Date.UTC(2026, 11, 7, 21, 59) }]);
+    assert.deepEqual([list[1].name, list[1].short, list[1].icon], ["Antigravity Gemini", "Gemini", "icons/antigravity.svg"]);
+  });
+
+  it("keeps a failed check as a meter that says why", () => {
+    const list = meters({ codex: { error: "Not logged in" } });
+    assert.deepEqual(list.map((m) => [m.key, m.error]), [["codex", "Not logged in"]]);
+  });
+
+  it("shows the chosen meter, else the first with numbers", () => {
+    const list = meters({ ...states, claude: { error: "Not logged in" } });
+    assert.equal(activeMeter(list, "antigravity:claude-and-gpt-models").key, "antigravity:claude-and-gpt-models");
+    assert.equal(activeMeter(list, "codex").key, "antigravity:gemini-models", "a choice that's gone falls back");
+    assert.equal(activeMeter([], "claude"), null);
   });
 });
 

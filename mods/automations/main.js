@@ -4,6 +4,7 @@ import { checking, notify, props, run, terminals, theme, watchFolder, window } f
 import { SidebarTabsController } from "./sidebar-tabs.js";
 import { FileEditorController } from "./editor.js";
 import { AutomationForm } from "./form.js";
+import { button } from "./form-view.js";
 import { BotForm } from "./bot-form.js";
 import {
   CHROME_ICON,
@@ -554,7 +555,8 @@ export default class Automations extends View {
                 const st = r.state === "running" ? null : outcomeMeta(t, r.outcome?.status);
                 const dur = r.finishedAt && r.startedAt ? formatDuration(r.finishedAt - r.startedAt) : "";
                 const live = Boolean(r.terminal && liveSet.has(r.terminal));
-                return h_flex()
+                const canDelete = alive && this.state?.canDeleteRuns && r.state === "finished";
+                const row = h_flex()
                   .id(`run-hist-${r.id}`)
                   .h(24)
                   .px(6)
@@ -592,11 +594,36 @@ export default class Automations extends View {
                       .child(r.state === "running" ? "Running…" : r.outcome?.summary || st.label),
                   )
                   .when(live, (el) => el.child(div().text_size(9.5).text_color(t.accent).child("tab")))
-                  .child(div().flex_none().text_size(10).text_color(t.dim).child(dur || relativeTime(r.startedAt)));
+                  .child(div().flex_none().text_size(10).text_color(t.dim).child(dur || relativeTime(r.startedAt)))
+                  .when(Boolean(canDelete), (el) => el.child(this.iconBtn(
+                    `run-delete-${r.id}`, ICON("trash"), `Delete run: ${r.outcome?.summary || st.label}`,
+                    this.confirmRunDelete === r.id, t.ansi1, (_e, cx) => {
+                      this.confirmRunDelete = this.confirmRunDelete === r.id ? null : r.id;
+                      cx.notify();
+                    },
+                  )));
+                return v_flex().gap(2).child(row)
+                  .when(Boolean(canDelete) && this.confirmRunDelete === r.id, (el) =>
+                    el.child(this.renderRunDeleteConfirmation(auto.id, r.id, t)),
+                  );
               }),
             ),
           ),
       );
+  }
+
+  renderRunDeleteConfirmation(automationId, runId, t) {
+    return v_flex().gap(5).px(6).py(6).rounded(5).bg(t.chrome).border_1().border_color(t.border)
+      .child(div().text_size(11).text_color(t.foreground).child("Permanently delete this run and its result files?"))
+      .child(h_flex().gap(5).flex_wrap()
+        .child(button(t, `run-cancel-${runId}`, "Cancel", (_e, cx) => {
+          this.confirmRunDelete = null;
+          cx.notify();
+        }))
+        .child(button(t, `run-confirm-${runId}`, "Delete run", (_e, cx) => {
+          this.confirmRunDelete = null;
+          this.doAsync("delete-run", () => sendRunnerCommand({ type: "delete-run", automationId, runId }), cx);
+        }, { danger: true, disabled: Boolean(this.busyAction) })));
   }
 
   renderCollapsed(t, alive, paused, runningCount, unreadCount, cx) {

@@ -91,6 +91,7 @@ export interface RunRecord {
   startedAt: number;
   finishedAt?: number | null;
   state: "running" | "finished";
+  deleted?: boolean;
   outcome?: Outcome | null;
   terminal?: string | null;
   space?: string | null;

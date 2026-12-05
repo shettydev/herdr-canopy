@@ -66,6 +66,7 @@ class AutomationRunner {
   private activeRuns = new Map<string, ActiveRun>();
   private queue: QueuedTrigger[] = [];
   private runsCache: RunRecord[] = [];
+  private finishingRuns = new Set<string>();
   private config: RunnerConfig = { paused: false, maxConcurrency: 2, keepTabs: 15 };
   private startedAt = Date.now();
   private watchers: fsSync.FSWatcher[] = [];
@@ -431,8 +432,8 @@ class AutomationRunner {
           runDir,
         };
         await this.store.appendRun(skippedRecord);
-        this.upsertRunCache(skippedRecord);
         await this.deliverSinks(def, skippedRecord, skippedRecord.outcome!);
+        this.upsertRunCache(skippedRecord);
         await this.writeStateSnapshot();
         return;
       }
@@ -492,6 +493,7 @@ class AutomationRunner {
       // Check if killed while running
       if (!this.activeRuns.has(runId)) return;
 
+      this.finishingRuns.add(runId);
       record.state = "finished";
       record.finishedAt = Date.now();
       record.outcome = outcome;
@@ -511,6 +513,7 @@ class AutomationRunner {
           summary: String(e instanceof Error ? e.message : e).slice(0, 200),
           source: "runner",
         };
+        this.finishingRuns.add(runId);
         record.state = "finished";
         record.finishedAt = Date.now();
         record.outcome = outcome;
@@ -520,6 +523,7 @@ class AutomationRunner {
         await this.deliverSinks(def, record, outcome);
       }
     } finally {
+      this.finishingRuns.delete(runId);
       await this.writeStateSnapshot();
       await this.drainQueue();
     }
@@ -616,6 +620,23 @@ class AutomationRunner {
       await this.resumeAll();
     } else if (cmd.type === "kill-run" && cmd.runId) {
       await this.killRun(cmd.runId);
+    } else if (cmd.type === "delete-run" && cmd.runId) {
+      const record = this.runsCache.find((run) => run.id === cmd.runId && run.automationId === cmd.automationId);
+      if (!record || record.deleted) return;
+      try {
+        if (this.finishingRuns.has(record.id)) throw new Error("This run is still finishing. Try again in a moment.");
+        this.upsertRunCache(await this.store.deleteRun(record));
+      } catch (error) {
+        const body = error instanceof Error ? error.message : String(error);
+        this.log.warn("Could not delete run", { runId: record.id, error: body });
+        await this.store.appendNotification({
+          id: `delete-failed-${cmd.id}`,
+          at: Date.now(),
+          title: "Could not delete run",
+          body,
+          level: "error",
+        }).catch(() => {});
+      }
     } else if (cmd.type === "reload") {
       await this.reloadAutomations();
     } else if (cmd.type === "mark-read" && cmd.runId) {
@@ -652,10 +673,11 @@ class AutomationRunner {
       isLaunchAgentLoaded(),
     ]);
 
+    const visibleRuns = this.runsCache.filter((run) => !run.deleted && !this.finishingRuns.has(run.id));
     const automations = [...this.automations.values()]
       .sort((a, b) => a.name.localeCompare(b.name))
       .map((a) => {
-        const myRuns = this.runsCache.filter((r) => r.automationId === a.id);
+        const myRuns = visibleRuns.filter((r) => r.automationId === a.id);
         const running = [...this.activeRuns.values()].find((ar) => ar.automation.id === a.id)?.record ?? null;
         const lastRun = myRuns.find((r) => r.state === "finished") ?? null;
         return {
@@ -677,7 +699,7 @@ class AutomationRunner {
         };
       });
 
-    const finishedRuns = this.runsCache.filter((r) => r.state === "finished" && r.outcome);
+    const finishedRuns = visibleRuns.filter((r) => r.state === "finished" && r.outcome);
     const inbox = finishedRuns.slice(0, 80).map((r) => ({
       runId: r.id,
       automationId: r.automationId,
@@ -700,6 +722,7 @@ class AutomationRunner {
       mode: MODE,
       startedAt: this.startedAt,
       heartbeatAt: Date.now(),
+      canDeleteRuns: true,
       paused: this.config.paused,
       config: this.config,
       launchAgent: { installed: laInstalled, loaded: laLoaded },
@@ -712,7 +735,7 @@ class AutomationRunner {
       queued: this.queue.length,
       automations,
       inbox,
-      recentRuns: this.runsCache.slice(0, 60),
+      recentRuns: visibleRuns.slice(0, 60),
     };
 
     await this.store.writeSnapshot(snapshot);

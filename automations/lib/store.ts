@@ -32,6 +32,7 @@ export interface UiCommand {
     | "pause-all"
     | "resume-all"
     | "kill-run"
+    | "delete-run"
     | "reload"
     | "mark-read"
     | "archive-inbox"
@@ -163,6 +164,26 @@ export class AutomationStore {
 
   async appendRun(record: RunRecord): Promise<void> {
     await fs.appendFile(this.runsFile, JSON.stringify(record) + "\n", "utf8");
+  }
+
+  async deleteRun(record: RunRecord): Promise<RunRecord> {
+    if (record.state !== "finished") throw new Error("Only finished runs can be deleted.");
+    if (!/^r-[a-z0-9]+-[a-z0-9]+$/.test(record.id)) throw new Error("Invalid run ID.");
+    const dir = path.resolve(this.runsDir, record.id);
+    if (dir !== path.resolve(record.runDir)) throw new Error("Invalid run folder.");
+    if (record.deleted) return record;
+
+    // Remove only the runner-owned folder, never a result path supplied by an action.
+    await fs.rm(dir, { recursive: true, force: true });
+    const deleted: RunRecord = {
+      ...record,
+      deleted: true,
+      resultPath: null,
+      outcome: record.outcome ? { status: record.outcome.status, summary: "" } : null,
+    };
+    // Keep the record for cooldowns and daily limits. The latest log entry wins after restart.
+    await this.appendRun(deleted);
+    return deleted;
   }
 
   // Loads recent run records (deduplicating by run.id so the latest state wins)

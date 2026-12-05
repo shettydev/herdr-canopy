@@ -248,6 +248,17 @@
       },
       "edge": "bottom",
       "align": "end"
+    },
+    {
+      "id": "board-prs",
+      "content": {
+        "mod": "board",
+        "props": {
+          "watch": true
+        }
+      },
+      "edge": "bottom",
+      "align": "end"
     }
   ]
 }

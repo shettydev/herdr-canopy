@@ -31,6 +31,9 @@ import {
   locate, firstCard, step, neighbour, reorderTarget, urgency, attentionQueue, nextInQueue,
   agentCardId, seedCard,
 } from "./logic.js";
+import { cardPrs, folderKey } from "./prs.js";
+import { agentTitle } from "./titles.js";
+import { PrWatch, PRS_KEY, WATCH_MS } from "./watch.js";
 
 export { loadBoard, statusOf, columnIds, moveCard };
 
@@ -48,11 +51,13 @@ const SLIDE = { duration: 200, easing: "ease-out" };
 const RANK = { blocked: 0, done: 1, working: 2, idle: 3 };
 const DRAG_START_PX = 5;
 const RAIL_W = 44;
+const STATE_WORD = { open: "Open", draft: "Draft", merged: "Merged", closed: "Closed" };
+const CHECK_WORD = { pass: "passing", fail: "failing", pending: "running" };
 const ARROWS = { left: "left", right: "right", up: "up", down: "down", h: "left", l: "right", k: "up", j: "down" };
 const SHORTCUTS = [
   ["Navigate", [["← ↑ → ↓", "Select a card (or h j k l)"], ["↵", "Open the selected tab"], ["A", "Next tab that needs you (blocked first)"], ["/  ⌘F", "Search · ↵ opens the match"]]],
   ["Move", [["⇧← ⇧→", "Move to the previous / next status"], ["⇧↑ ⇧↓", "Move up / down in its column"], ["1 – 9", "Send to status 1–9"]]],
-  ["Card", [["R", "Rename on board"], ["P", "Pin / unpin"], ["N", "New tab in this column"]]],
+  ["Card", [["R", "Rename on board"], ["P", "Pin / unpin"], ["G", "Open its pull request"], ["N", "New tab in this column"]]],
   ["Columns", [["C", "Collapse / expand this column"], ["⇧C", "Expand every column"], ["Esc", "Back out · close board"]]],
 ];
 
@@ -110,25 +115,20 @@ function spaceMark(space, t, size) {
 function inside(r, p) { return r && p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height; }
 function uid() { return `s${Date.now().toString(36)}${Math.floor(Math.random() * 1e4).toString(36)}`; }
 
-// A tab's label as the tab bar shows it: the name someone gave it, else its agent's live title, else its program.
-const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+// A tab's label as the tab bar shows it: the name someone gave it, else its agent's own title
+// (titles.js), else its program.
 function tabLabel(tab, lead) {
   const prog = lead?.program?.name;
   const base = tab.named ? tab.name : prog ?? `Tab ${tab.index}`;
   if (!lead?.program?.agent) return base;
-  const live = clean(lead.title);
-  const path = /^[~/]|^[A-Za-z]:\\/.test((lead.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
-  const telling = live && live !== lead.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== lead.program.key;
-  return (tab.name === prog || !tab.named) && telling ? live : base;
+  const live = agentTitle(lead);
+  return (tab.name === prog || !tab.named) && live ? live : base;
 }
 
-// An agent card's label: its pane's name, else its live title when that says something, else its program.
+// An agent card's label: the title the agent gave its session (Claude Code's task, OpenCode's
+// session title without "OC | "), else its pane's name, else its program.
 function agentLabel(a) {
-  if (a.pane_name) return a.pane_name;
-  const prog = a.program?.name;
-  const live = clean(a.title);
-  const telling = live && live !== prog && !/^[~/]|^[A-Za-z]:\\/.test(live) && !live.includes("@") && live.toLowerCase() !== a.program?.key;
-  return telling ? live : (prog ?? a.address);
+  return agentTitle(a) ?? a.pane_name ?? a.program?.name ?? a.address;
 }
 
 // One card per tab: a tab is one piece of work in a space. With `perAgent`, a tab with agents
@@ -149,7 +149,7 @@ export function buildItems(perAgent = loadBoard(shared(KEY)).perAgent) {
           items.push({
             id: agentCardId(a.address), kind: "agent", agent: a, parent: tb.id, tab: tb, space: s,
             name: agentLabel(a), tabName: label,
-            branch: p?.branch ?? s.branch, cwd: p?.cwd ?? s.folder,
+            branch: p?.branch ?? s.branch, cwd: p?.cwd ?? s.folder, folder: folderKey(s.machine, p?.cwd ?? s.folder),
             status: a.status, active: s.active && tb.active && a.focused, settled: tb.settled,
             changed: a.since ?? tb.changed_at ?? 0, agents: [a], panes: 1,
           });
@@ -159,7 +159,7 @@ export function buildItems(perAgent = loadBoard(shared(KEY)).perAgent) {
       items.push({
         id: tb.id, kind: "tab", tab: tb, space: s, name: label, tabName: label,
         children: mine.map((a) => agentCardId(a.address)),
-        branch: lead?.branch ?? s.branch, cwd: lead?.cwd ?? s.folder,
+        branch: lead?.branch ?? s.branch, cwd: lead?.cwd ?? s.folder, folder: folderKey(s.machine, lead?.cwd ?? s.folder),
         status: tb.status, active: s.active && tb.active, settled: tb.settled,
         changed: tb.changed_at ?? 0, agents: mine, panes: tp.length,
       });
@@ -172,6 +172,15 @@ export function buildItems(perAgent = loadBoard(shared(KEY)).perAgent) {
 
 export default class Board extends View {
   init(_props, cx) {
+    // The layout's invisible instance only watches agents for PRs (watch.js); it draws nothing.
+    if ((_props ?? props())?.watch) {
+      this.watcher = new PrWatch();
+      if (!checking()) {
+        cx.timer.after(2000, (cx) => cx.spawn(async () => this.watcher.tick()));
+        cx.timer.every(WATCH_MS, (cx) => cx.spawn(async () => this.watcher.tick()));
+      }
+      return;
+    }
     this.focus = cx.focus_handle();
     this.query = "";
     this.search = InputState.new({ placeholder: "Search tabs, spaces, branches" });
@@ -209,6 +218,7 @@ export default class Board extends View {
   }
 
   async close() {
+    if (this.watcher) return;
     this.search?.release();
     this.colScroll?.release();
     this.renaming?.input.release();
@@ -586,10 +596,18 @@ export default class Board extends View {
     else if (/^[1-9]$/.test(key)) { const s = this.b.statuses[Number(key) - 1]; if (sel && s) this.sendTo(sel, s.id, cx); }
     else if (key === "r" || key === "f2") { if (sel) later((cx) => this.startRename(sel, cx)); }
     else if (key === "p") { if (sel) this.setPinned(sel, !this.b.cards[sel]?.pinned); }
+    else if (key === "g") { if (sel) this.openPr(sel, cx); }
     else if (key === "n") { const st = sel ? statusOf(this.b, sel) : this.b.landing; later(() => this.newIn(st)); }
     else if (key === "c") this.collapseSelected();
     else return false;
     return true;
+  }
+
+  // G: the selected card's first pill (its branch's PR, else the latest one its agent mentioned).
+  openPr(id, cx) {
+    const it = this.byId?.get(id);
+    const p = it ? this.prsOf(it)[0] : null;
+    if (p) cx.open_url(p.pr?.url ?? `https://github.com/${p.repo}/pull/${p.n}`);
   }
 
   // ----- render pieces -----
@@ -775,6 +793,7 @@ export default class Board extends View {
     const isAgent = sp.kind === "agent";
     // Under the name: its own name when renamed, then (for an agent) its tab, its space, its branch.
     const prog = isAgent ? sp.agent.program : null;
+    const pills = this.prsOf(sp);
     const meta = [
       alias ? sp.name : null,
       isAgent && sp.tabName !== name && sp.tabName !== sp.name ? sp.tabName : null,
@@ -804,8 +823,52 @@ export default class Board extends View {
           const seg = div().truncate().child(m);
           return [...(i ? ["·"] : []), last ? seg.min_w(0) : seg.flex_none().max_w(140)];
         }))))
+      .when(pills.length > 0, (el) => el.child(this.prRow(c, sp, pills, ghost)))
       .when(!isAgent && list.length > 0, (el) => el.child(this.agentStrip(c, sp, sorted, open, ghost)))
       .when(open && !isAgent, (el) => el.child(v_flex().pl(24).gap(1).children(sorted.map((a) => this.agentRow(c, a)))));
+  }
+
+  // A card's pull requests: its branch's PR, then the ones its agents talked about (prs.js).
+  prsOf(sp) {
+    return cardPrs({ folder: sp.folder, branch: sp.branch, agents: sp.agents.map((a) => a.address) }, this.prStore);
+  }
+
+  // Up to four pills, lined up with the card's name; the rest are counted.
+  prRow(c, sp, pills, ghost) {
+    const shown = pills.slice(0, 4), rest = pills.slice(4);
+    return h_flex().pl(45).gap(4).flex_wrap().items_center()
+      .children(shown.map((p) => this.prPill(c, sp, p, ghost)))
+      .when(rest.length > 0, (el) => el.child(div().id(`prs-more-${sp.id}`).h(20).px(2).flex().items_center().text_size(10.5).text_color(c.dim)
+        .tooltip(`Also mentioned: ${rest.map((p) => `#${p.n}`).join(", ")}`)
+        .child(`+${rest.length}`)));
+  }
+
+  // A PR pill in two parts. Left, on the card's own surface: where it comes from, a branch for
+  // the branch's PR and a speech bubble for one the agent talked about (both when it is both).
+  // Right, in the PR's state color: its state icon, number and checks. Click opens it on GitHub.
+  prPill(c, sp, p, ghost) {
+    const t = c.t, pr = p.pr;
+    const state = pr?.state ?? null;
+    const tone = state ? hex6({ open: t.ansi2, draft: t.dim, merged: t.ansi5, closed: t.ansi1 }[state], "#8b949e") : hex6(c.muted, "#8b949e");
+    const own = this.prStore?.folders?.[sp.folder];
+    const num = p.repo && own && p.repo !== own ? `${p.repo.split("/")[1]}#${p.n}` : `#${p.n}`;
+    const from = p.branch && p.chat ? `The PR for ${sp.branch}, also mentioned in the chat`
+      : p.branch ? `The PR for ${sp.branch}` : "Mentioned in the agent's chat";
+    const facts = pr ? [STATE_WORD[state], pr.review, pr.checks ? `checks ${CHECK_WORD[pr.checks]}` : null].filter(Boolean).join(", ") : null;
+    const tip = `${from}\n${p.repo}#${p.n}${pr?.title ? ` ${pr.title}` : ""}\n${facts ?? this.prStore?.errors?.[p.key] ?? this.prStore?.errors?.[p.repo] ?? "Details are on their way"}`;
+    const url = pr?.url ?? `https://github.com/${p.repo}/pull/${p.n}`;
+    return h_flex().id(`pr-${sp.id}-${p.key}`).h(20).flex_none().rounded(6).overflow_hidden()
+      .border_1().border_color(tone + "44")
+      .when(!ghost, (el) => el.cursor_pointer().tooltip(tip).hover((s) => s.border_color(tone + "aa"))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(url); }))
+      .child(h_flex().h_full().px(5).gap(3).items_center().bg(c.field).text_color(c.muted)
+        .when(p.branch, (el) => el.child(svg(ic("git-branch")).size(11)))
+        .when(p.chat, (el) => el.child(svg(ic("message-circle")).size(p.branch ? 10 : 11))))
+      .child(h_flex().h_full().px(6).gap(4).items_center().bg(tone + "1c").text_color(tone).text_size(11).font_medium()
+        .when(Boolean(state), (el) => el.child(svg(ic(`pr-${state}`)).size(12)))
+        .child(num)
+        .when(Boolean(pr?.checks), (el) => el.child(div().size(6).rounded(3).bg({ pass: t.ansi2, fail: t.ansi1, pending: t.ansi3 }[pr.checks]))));
   }
 
   agentStrip(c, sp, sorted, open, ghost) {
@@ -1064,7 +1127,7 @@ export default class Board extends View {
     if (b.filter === "attention" && !list.some((a) => a.status === "blocked" || a.status === "done")) return false;
     const q = this.query.trim().toLowerCase();
     if (!q) return true;
-    const hay = [b.cards[sp.id]?.alias, sp.name, sp.tabName, sp.branch, sp.cwd, sp.space.name, sp.space.machine, ...sp.agents.map((a) => a.program?.name)].filter(Boolean).join(" ").toLowerCase();
+    const hay = [b.cards[sp.id]?.alias, sp.name, sp.tabName, sp.branch, sp.cwd, sp.space.name, sp.space.machine, ...sp.agents.map((a) => a.program?.name), ...this.prsOf(sp).map((p) => `#${p.n} ${p.pr?.title ?? ""}`)].filter(Boolean).join(" ").toLowerCase();
     return q.split(/\s+/).every((w) => hay.includes(w));
   }
 
@@ -1079,7 +1142,9 @@ export default class Board extends View {
   }
 
   render() {
+    if (this.watcher) return div().w(0).h(0);
     const c = this.palette();
+    this.prStore = shared(PRS_KEY);
     const list = buildItems();
     this.spaceCount = spaces().length;
     const b = checking() ? this.b : this.adopt(this.b, list);

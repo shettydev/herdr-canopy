@@ -64,7 +64,7 @@ describe("jcode-agents resolveAgentDisplay", () => {
     assert.equal(result.label, "jcode/creek Spider");
   });
 
-  it("keeps named jcode tab labels intact and displays the jcode session emoji", () => {
+  it("shows the session's own title over a named tab, with the jcode session emoji", () => {
     const agent = { address: "t4", app: "jcode", program: jcodeProgram, title: "🐌 jcode/creek Snail" };
     const tab = { id: "tb4", name: "dirmacs", named: true };
     const lead = { terminal: "t4", program: jcodeProgram, title: "🐌 jcode/creek Snail" };
@@ -73,13 +73,13 @@ describe("jcode-agents resolveAgentDisplay", () => {
     const result = resolveAgentDisplay({ agent, tab, lead, jcode });
 
     assert.equal(result.emoji, "🐌");
-    assert.equal(result.label, "dirmacs");
+    assert.equal(result.label, "jcode/creek Snail");
   });
 
-  it("keeps a user-chosen emoji in a manually named tab when it differs from the session emoji", () => {
-    const agent = { address: "t5", app: "jcode", program: jcodeProgram, title: "🐗 jcode/creek Boar" };
+  it("falls back to a named tab before the session has a title, keeping a different user-chosen emoji", () => {
+    const agent = { address: "t5", app: "jcode", program: jcodeProgram, title: "jcode" };
     const tab = { id: "tb5", name: "🔥 hotfix", named: true };
-    const lead = { terminal: "t5", program: jcodeProgram, title: "🐗 jcode/creek Boar" };
+    const lead = { terminal: "t5", program: jcodeProgram, title: "jcode" };
     const jcode = { session: "boar", emoji: "🐗", server: "creek", server_icon: "💧", title: "" };
 
     const result = resolveAgentDisplay({ agent, tab, lead, jcode });
@@ -88,10 +88,10 @@ describe("jcode-agents resolveAgentDisplay", () => {
     assert.equal(result.label, "🔥 hotfix");
   });
 
-  it("strips the same leading emoji from a manually named tab if it duplicates the session icon", () => {
-    const agent = { address: "t6", app: "jcode", program: jcodeProgram, title: "🐗 jcode/creek Boar" };
+  it("strips the same leading emoji from a named tab it falls back to if it duplicates the session icon", () => {
+    const agent = { address: "t6", app: "jcode", program: jcodeProgram, title: "~/src/boar" };
     const tab = { id: "tb6", name: "🐗 boar fix", named: true };
-    const lead = { terminal: "t6", program: jcodeProgram, title: "🐗 jcode/creek Boar" };
+    const lead = { terminal: "t6", program: jcodeProgram, title: "~/src/boar" };
     const jcode = { session: "boar", emoji: "🐗", server: "creek", server_icon: "💧", title: "" };
 
     const result = resolveAgentDisplay({ agent, tab, lead, jcode });

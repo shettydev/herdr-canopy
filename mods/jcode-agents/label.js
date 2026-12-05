@@ -27,15 +27,43 @@ export function isJcodeAgent(a) {
   return /jcode/i.test(`${a?.app ?? ""} ${a?.program?.key ?? ""} ${a?.program?.name ?? ""}`);
 }
 
-function titleWithSource(tab, l) {
-  const prog = l?.program?.name;
-  const live = clean(l?.title);
+// An agent's own title: the one Claude Code, OpenCode, Codex, jcode and others give their session,
+// without what each wraps around it ("OC | " for OpenCode), or null before it has one.
+// Same rules as mods/board/titles.js; tests/agent-titles.test.js holds the two together.
+export const TITLE_RULES = {
+  opencode: { prefix: /^OC\s*\|\s*/, untitled: /^(?:opencode|new session(?:\s*-.*)?)$/i },
+  claude: { untitled: /^claude(?: code)?$/i },
+  codex: { untitled: /^codex$/i },
+  gemini: { untitled: /^gemini(?: cli)?$/i },
+  jcode: { untitled: /^jcode$/i },
+  pi: { untitled: /^pi$/i },
+};
+
+const kindOf = (a) => {
+  const k = `${a?.app ?? ""} ${a?.program?.key ?? ""} ${a?.program?.name ?? ""}`.toLowerCase();
+  return Object.keys(TITLE_RULES).find((x) => k.includes(x)) ?? null;
+};
+
+export function agentTitle(a) {
+  const raw = String(a?.title ?? "");
   // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
-  const path = /^[~/]|^[A-Za-z]:\\/.test((l?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
-  const telling = live && live !== (l?.terminal ?? l?.address) && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== l?.program?.key;
-  return (tab.name === prog || !tab.named) && telling
-    ? { text: live, live: true }
-    : { text: tab.name, live: false };
+  if (/^[~/]|^[A-Za-z]:\\/.test(raw.replace(/^[^\p{L}\p{N}~/\\]+/u, ""))) return null;
+  const rule = TITLE_RULES[kindOf(a)] ?? {};
+  let t = clean(raw);
+  if (rule.prefix) t = t.replace(rule.prefix, "").trim();
+  if (!t || t.includes("@") && !/\s/.test(t)) return null;
+  if (rule.untitled?.test(t)) return null;
+  const prog = a?.program;
+  if (prog && (t === prog.name || t.toLowerCase() === prog.key)) return null;
+  if (t === a?.address || t === a?.terminal) return null;
+  return t;
+}
+
+// The agent's own title wins, even over a tab someone named; the tab's name is for an agent
+// that hasn't produced a title yet. (A name given on the Workspace Board wins over both: main.js.)
+function titleWithSource(tab, l) {
+  const live = agentTitle(l);
+  return live ? { text: live, live: true } : { text: tab.name, live: false };
 }
 
 export function title(tab, l) {
@@ -62,7 +90,7 @@ export function resolveAgentDisplay({ agent, tab, lead, many = false, jcode = nu
   const raw = tab
     ? titleWithSource(many ? { ...tab, named: false } : tab, many ? agent : lead)
     : (() => {
-        const live = clean(agent?.title);
+        const live = agentTitle(agent);
         return live ? { text: live, live: true } : { text: agent?.program?.name || "", live: false };
       })();
 

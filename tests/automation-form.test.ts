@@ -53,12 +53,12 @@ test("installed agent selection round-trips its launch arguments without convert
   assert.ok(validateDraft({ ...draft, agent: null }, parser).agent);
 });
 
-test("the runner launches the chosen agent and reports a rejected prompt instead of falling back to Claude", async (t) => {
+test("a missing agent on Herdr's PATH is retried by absolute path and prompt errors name that agent", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "canopy-agent-run-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const draft = {
     ...defaultDraft(dir), name: "Agent review", trigger: "manual", instructions: "Summarize the project.",
-    actionType: "agent", agent: { key: "opencode", name: "OpenCode", argv: ["opencode", "--model", "provider/model"] },
+    actionType: "agent", agent: { key: "test-agent", name: "Test agent", argv: ["sh", "--model", "provider/model"] },
   };
   const automation = parser.parseAutomationMarkdown("agent-review", "", renderMarkdown(draft));
   automation.target.space = "spTest";
@@ -72,18 +72,24 @@ test("the runner launches the chosen agent and reports a rejected prompt instead
     subscribeHcEvents: () => () => {},
     async hc(args: string[]) {
       calls.push(args);
-      if (args[0] === "run") return { code: 0, stdout: '{"address":"tTest"}', stderr: "" };
+      if (args[0] === "run") {
+        if (args.at(-3) === "sh") {
+          return { code: 1, stdout: "", stderr: '{"error":{"kind":"spawn_failed","message":"cannot start \\"sh\\": No such file or directory (os error 2)"}}' };
+        }
+        return { code: 0, stdout: '{"address":"tTest"}', stderr: "" };
+      }
       if (args[0] === "wait") return { code: 0, stdout: "", stderr: "" };
       return { code: 1, stdout: "", stderr: "input blocked" };
     },
   } as Parameters<typeof botAction.run>[0];
   const handle = await botAction.run(ctx, automation.action.cfg, { trigger: "manual", at: 1 });
   const outcome = await handle.done;
-  assert.deepEqual(calls[0].slice(-4), ["--", "opencode", "--model", "provider/model"]);
-  assert.equal(calls[2][0], "send");
-  assert.match(calls[2].at(-1) ?? "", /Summarize the project/);
+  assert.deepEqual(calls[0].slice(-4), ["--", "sh", "--model", "provider/model"]);
+  assert.deepEqual(calls[1].slice(-4), ["--", Bun.which("sh"), "--model", "provider/model"]);
+  assert.equal(calls[3][0], "send");
+  assert.match(calls[3].at(-1) ?? "", /Summarize the project/);
   assert.equal(outcome.status, "error");
-  assert.match(outcome.summary, /OpenCode.*input blocked/);
+  assert.match(outcome.summary, /Test agent.*input blocked/);
 });
 
 test("an existing rule keeps its original trigger, comments and extra settings when only the name changes", async () => {

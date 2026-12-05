@@ -11,6 +11,7 @@ import type {
 } from "../../lib/types.ts";
 import {
   detectTerminalSession,
+  enrichedEnv,
   expandTilde,
   extractTerminalStatus,
   isHerdrAppRunning,
@@ -20,6 +21,16 @@ import {
 } from "../../lib/hc.ts";
 import { createPerRunWorktree } from "../../lib/worktree.ts";
 import { parseDurationMs, parseFrontmatter } from "../../lib/yaml.ts";
+
+function missingExecutable(result: { code: number; stderr: string; stdout: string }): boolean {
+  if (result.code === 0) return false;
+  try {
+    const { error } = JSON.parse((result.stderr || result.stdout).trim());
+    return error?.kind === "spawn_failed" && /\bos error 2\b/.test(error.message);
+  } catch {
+    return false;
+  }
+}
 
 function parseAgent(raw: unknown): { key: string; name: string; argv: string[] } | null {
   if (!raw || typeof raw !== "object") return null;
@@ -579,7 +590,15 @@ const botAction: ActionModule = {
       }
     }
 
-    const launched = await ctx.hc(hcArgs, { timeout: 75_000 });
+    let launched = await ctx.hc(hcArgs, { timeout: 75_000 });
+    if (agent && !machine && !/[/\\]/.test(agent.argv[0]) && missingExecutable(launched)) {
+      // The core may have started from the desktop with a shorter PATH than the runner.
+      const executable = Bun.which(agent.argv[0], { PATH: enrichedEnv().PATH, cwd: baseFolder });
+      if (executable) {
+        const commandIndex = hcArgs.length - agent.argv.length;
+        launched = await ctx.hc([...hcArgs.slice(0, commandIndex), executable, ...agent.argv.slice(1)], { timeout: 75_000 });
+      }
+    }
     if (launched.code !== 0) {
       return {
         worktreePath,

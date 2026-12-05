@@ -42,6 +42,19 @@ export function title(tab, l) {
   return titleWithSource(tab, l).text;
 }
 
+// The name someone gave this agent on the Workspace Board (shared "board"), or null.
+// An agent card's own name wins; its tab card's name counts only when the agent is the tab's
+// only one, so agents sharing a tab don't all read the same. Card ids match mods/board:
+// a tab id, or "agent:<address>".
+export function boardAlias(board, agent, many = false) {
+  const cards = board && typeof board === "object" && board.cards && typeof board.cards === "object" ? board.cards : {};
+  const named = (id) => {
+    const alias = cards[id]?.alias;
+    return typeof alias === "string" && alias.trim() ? alias.trim() : null;
+  };
+  return named(`agent:${agent?.address}`) ?? (many ? null : named(agent?.tab));
+}
+
 // Resolves a row's leading jcode emoji and text label without duplicating icons
 // that jcode puts at the start of its live terminal title (e.g. "🐗 jcode/creek Boar"
 // or "🌐 jcode/creek Raccoon · last ~3s").

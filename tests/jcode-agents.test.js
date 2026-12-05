@@ -1,6 +1,28 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { clean, resolveAgentDisplay } from "../mods/jcode-agents/label.js";
+import { clean, resolveAgentDisplay, boardAlias } from "../mods/jcode-agents/label.js";
+
+describe("jcode-agents boardAlias", () => {
+  const agent = { address: "t7", tab: "tb1" };
+
+  it("uses the agent card's board name first", () => {
+    const board = { cards: { "agent:t7": { alias: "Bugs in Mobile" }, tb1: { alias: "Tab name" } } };
+    assert.equal(boardAlias(board, agent), "Bugs in Mobile");
+    assert.equal(boardAlias(board, agent, true), "Bugs in Mobile");
+  });
+
+  it("falls back to the tab card's name only when the agent is alone in its tab", () => {
+    const board = { cards: { tb1: { alias: "  Release prep " } } };
+    assert.equal(boardAlias(board, agent), "Release prep");
+    assert.equal(boardAlias(board, agent, true), null);
+  });
+
+  it("ignores missing, empty or malformed board state", () => {
+    assert.equal(boardAlias(undefined, agent), null);
+    assert.equal(boardAlias({ cards: { "agent:t7": { alias: "  " } } }, agent), null);
+    assert.equal(boardAlias({ cards: { "agent:t7": { alias: 3 } } }, agent), null);
+  });
+});
 
 describe("jcode-agents resolveAgentDisplay", () => {
   const jcodeProgram = { key: "jcode", name: "jcode", agent: true };

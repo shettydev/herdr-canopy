@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   loadBoard, columnIds, moveCard, toggleCollapsed,
   step, neighbour, firstCard, reorderTarget, urgency, attentionQueue, nextInQueue,
+  agentCardId, seedStatus, seedCard,
 } from "../mods/board/logic.js";
 
 const list = ["a", "b", "c", "d", "e"].map((id) => ({ id }));
@@ -32,6 +33,45 @@ describe("board collapsed columns", () => {
     const next = moveCard(b, list, "a", "done", null);
     assert.deepEqual(columnIds(next, list, "done"), ["d", "e", "a"]);
     assert.deepEqual(next.collapsed, ["done"]);
+  });
+});
+
+describe("board card per agent", () => {
+  const x = agentCardId("x"), y = agentCardId("y");
+
+  it("is off unless turned on", () => {
+    assert.equal(loadBoard({}).perAgent, false);
+    assert.equal(loadBoard({ perAgent: true }).perAgent, true);
+  });
+
+  it("starts a new agent card in its tab's column, else in landing", () => {
+    const b = board();
+    assert.equal(seedStatus(b, { id: x, parent: "c" }), "progress");
+    assert.equal(seedStatus(b, { id: x, parent: "unknown" }), "progress"); // landing
+    assert.equal(seedStatus(loadBoard({ landing: "todo" }), { id: x, parent: "c" }), "todo");
+  });
+
+  it("starts a tab card again in its first agent's column", () => {
+    const b = loadBoard({ cards: { [x]: { status: "done" }, [y]: { status: "todo" } } });
+    assert.equal(seedStatus(b, { id: "t", children: [x, y] }), "done");
+  });
+
+  it("puts a split tab's agents where the tab was, in order", () => {
+    const b = loadBoard({ cards: { a: { status: "todo" }, b: { status: "todo" } }, order: { todo: ["a", "b"] } });
+    const placed = new Map();
+    seedCard(b, { id: x, parent: "a" }, placed);
+    seedCard(b, { id: y, parent: "a" }, placed);
+    assert.deepEqual(b.order.todo, ["a", x, y, "b"]);
+    assert.deepEqual(b.cards[x], { status: "todo" });
+    const list = [{ id: x }, { id: y }, { id: "b" }];
+    assert.deepEqual(columnIds(b, list, "todo"), [x, y, "b"]);
+  });
+
+  it("appends when the column has no saved order", () => {
+    const b = board();
+    seedCard(b, { id: x, parent: "c" });
+    assert.equal(b.cards[x].status, "progress");
+    assert.equal(b.order.progress, undefined);
   });
 });
 

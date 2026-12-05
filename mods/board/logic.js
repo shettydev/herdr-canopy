@@ -23,6 +23,7 @@ export function loadBoard(raw) {
     landing: ids.has(b.landing) ? b.landing : (ids.has("progress") ? "progress" : statuses[0].id),
     filter: ["all", "agents", "attention"].includes(b.filter) ? b.filter : "all",
     hideEmpty: Boolean(b.hideEmpty),
+    perAgent: Boolean(b.perAgent),
     collapsed: Array.isArray(b.collapsed) ? [...new Set(b.collapsed.map(String))].filter((id) => ids.has(id)) : [],
     cards: b.cards && typeof b.cards === "object" ? b.cards : {},
     order: b.order && typeof b.order === "object" ? b.order : {},
@@ -32,6 +33,36 @@ export function loadBoard(raw) {
 export function statusOf(b, id) {
   const s = b.cards[id]?.status;
   return b.statuses.some((x) => x.id === s) ? s : b.landing;
+}
+
+// ---------- a card per agent ----------
+//
+// With `perAgent` on, every agent is its own card, so agents in one tab can sit in different
+// columns; tabs without agents stay tab cards. Agent cards live in the same `cards` map as tabs.
+
+export const agentCardId = (address) => `agent:${address}`;
+
+// Where a card the board hasn't seen yet starts: an agent card follows its tab's column,
+// a tab card follows the first of its agents that has one, anything else lands in `landing`.
+export function seedStatus(b, item) {
+  const from = [item.parent, ...(item.children ?? [])].find((id) => id && b.cards[id]);
+  return from ? statusOf(b, from) : b.landing;
+}
+
+// Gives a first-seen card its status and, when it came from a tab (or agent) card, the place right
+// after it in that column's saved order, so a split tab's agents stay where the tab was, in order.
+// Changes `b` in place (pass a working copy). `placed` remembers the last card put after each
+// anchor during one pass.
+export function seedCard(b, item, placed = new Map()) {
+  const status = seedStatus(b, item);
+  b.cards[item.id] = { ...(b.cards[item.id] ?? {}), status };
+  const ord = b.order[status];
+  const anchor = [item.parent, ...(item.children ?? [])].find((id) => id && ord?.includes(id));
+  if (!anchor || ord.includes(item.id)) return b;
+  const after = placed.get(anchor) ?? anchor;
+  ord.splice(ord.indexOf(after) + 1, 0, item.id);
+  placed.set(anchor, item.id);
+  return b;
 }
 
 // Full (unfiltered) column order: saved order first, then cards it doesn't know, by space order.

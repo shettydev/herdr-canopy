@@ -12,13 +12,16 @@
 //   workspaces land. Filter: show all, only spaces with agents, or only ones that need you.
 // - Collapse a column (its header button, double-click its header, or C) into a thin rail that
 //   still shows its count and whether anything in it needs you, and still takes drops.
+// - Filter > "A card per agent" splits a tab into one card per agent, so agents in the same tab
+//   (or space) can sit in different columns. A new agent card starts in its tab's column.
 // - Keyboard first: arrows (or hjkl) select a card, Enter opens it, Shift+arrows move it,
 //   1-9 send it to a status, A cycles through what needs you (blocked first). ? lists all keys.
 //   Enter in the search box opens the selected (or first) match.
 //
 // State (shared "board", persisted by Herdr):
-//   { statuses: [{id, name, icon, color}], landing, filter, hideEmpty, collapsed: [statusId],
-//     cards: { [tabId]: { status, alias?, pinned? } }, order: { [statusId]: [tabId] } }
+//   { statuses: [{id, name, icon, color}], landing, filter, hideEmpty, perAgent, collapsed: [statusId],
+//     cards: { [cardId]: { status, alias?, pinned? } }, order: { [statusId]: [cardId] } }
+//   A card id is a tab id, or "agent:<address>" for an agent card.
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
@@ -26,6 +29,7 @@ import { spaces, panes, agents, theme, run, props, closeOverlay, openOverlay, sh
 import {
   ICONS, COLORS, DEFAULT_STATUSES, loadBoard, statusOf, columnIds, moveCard, toggleCollapsed,
   locate, firstCard, step, neighbour, reorderTarget, urgency, attentionQueue, nextInQueue,
+  agentCardId, seedCard,
 } from "./logic.js";
 
 export { loadBoard, statusOf, columnIds, moveCard };
@@ -33,8 +37,14 @@ export { loadBoard, statusOf, columnIds, moveCard };
 const KEY = "board";
 const MAX_STATUSES = 12;
 const ic = (n) => `mods/board/icons/${n}.svg`;
-// Same avatar colors as the Spaces sidebar.
+// Space marks, drawn exactly as the Spaces sidebar draws them (mods/canopy-spaces/look.js is the
+// source): shared "space.icons" (icon name), "space.colors" (palette token or #hex) and
+// "space.avatar" (one style for every space).
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
+const MARK_STYLES = ["icon-color", "icon", "color", "letter"];
+const spaceIcon = (n) => `mods/canopy-spaces/icons/${n}.svg`;
+// Column width changes (collapse, expand, columns filling freed space) slide; window resizes snap.
+const SLIDE = { duration: 200, easing: "ease-out" };
 const RANK = { blocked: 0, done: 1, working: 2, idle: 3 };
 const DRAG_START_PX = 5;
 const RAIL_W = 44;
@@ -71,6 +81,32 @@ function programIcon(p, size, color) {
   if (!p?.icon) return div().size(size).rounded(size / 2).bg(color).flex_none();
   return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
 }
+// What reads on a fill: white on strong colors, near-black on light ones (as in look.js).
+function lightness(fill) {
+  const m = /^#([0-9a-f]{6})/i.exec(fill ?? "");
+  if (!m) return 0.5;
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(m[1].slice(i, i + 2), 16) / 255);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+function spaceMark(space, t, size) {
+  const token = (shared("space.colors") ?? {})[space.id] ?? "ansi6";
+  const fill = token.startsWith("#") ? token : MARK[token] ?? t[token] ?? MARK.ansi6;
+  const stored = (shared("space.icons") ?? {})[space.id];
+  const icon = typeof stored === "string" && /^[a-z0-9-]+$/.test(stored) ? stored : space.name === "~" ? "house" : "folder";
+  const look = MARK_STYLES.includes(shared("space.avatar")) ? shared("space.avatar") : "icon-color";
+  const l = lightness(fill);
+  const edged = (el) => (l > 0.7 || l < 0.08 ? el.border_1().border_color(t.border) : el);
+  const ink = l > 0.7 ? "#1f2328" : "#ffffff";
+  const slot = () => h_flex().size(size).flex_none().items_center().justify_center();
+  if (look === "icon") return slot().child(svg(spaceIcon(icon)).size(Math.round(size * 0.84)).text_color(fill));
+  if (look === "color") {
+    const d = Math.round(size * 0.56);
+    return slot().child(edged(div().size(d).rounded(Math.max(2, Math.round(d / 3))).bg(fill)));
+  }
+  const tile = edged(slot().rounded(Math.round(size * 0.28)).bg(fill));
+  if (look === "letter") return tile.text_size(size * 0.58).font_bold().text_color(ink).child(initial(space.name));
+  return tile.child(svg(spaceIcon(icon)).size(Math.round(size * 0.62)).text_color(ink));
+}
 function inside(r, p) { return r && p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height; }
 function uid() { return `s${Date.now().toString(36)}${Math.floor(Math.random() * 1e4).toString(36)}`; }
 
@@ -86,8 +122,18 @@ function tabLabel(tab, lead) {
   return (tab.name === prog || !tab.named) && telling ? live : base;
 }
 
-// One card per tab: a tab is one piece of work in a space.
-export function buildItems() {
+// An agent card's label: its pane's name, else its live title when that says something, else its program.
+function agentLabel(a) {
+  if (a.pane_name) return a.pane_name;
+  const prog = a.program?.name;
+  const live = clean(a.title);
+  const telling = live && live !== prog && !/^[~/]|^[A-Za-z]:\\/.test(live) && !live.includes("@") && live.toLowerCase() !== a.program?.key;
+  return telling ? live : (prog ?? a.address);
+}
+
+// One card per tab: a tab is one piece of work in a space. With `perAgent`, a tab with agents
+// gives one card per agent instead, so they can be moved to different columns.
+export function buildItems(perAgent = loadBoard(shared(KEY)).perAgent) {
   const ps = panes();
   const ag = agents();
   const items = [];
@@ -95,11 +141,27 @@ export function buildItems() {
     for (const tb of s.tabs) {
       const tp = ps.filter((p) => p.tab === tb.id);
       const lead = tp.find((p) => p.program?.agent) ?? tp.find((p) => p.focused) ?? tp[0];
+      const mine = ag.filter((a) => a.tab === tb.id);
+      const label = tabLabel(tb, lead);
+      if (perAgent && mine.length) {
+        for (const a of mine) {
+          const p = tp.find((x) => x.pane === a.pane) ?? lead;
+          items.push({
+            id: agentCardId(a.address), kind: "agent", agent: a, parent: tb.id, tab: tb, space: s,
+            name: agentLabel(a), tabName: label,
+            branch: p?.branch ?? s.branch, cwd: p?.cwd ?? s.folder,
+            status: a.status, active: s.active && tb.active && a.focused, settled: tb.settled,
+            changed: a.since ?? tb.changed_at ?? 0, agents: [a], panes: 1,
+          });
+        }
+        continue;
+      }
       items.push({
-        id: tb.id, tab: tb, space: s, name: tabLabel(tb, lead),
+        id: tb.id, kind: "tab", tab: tb, space: s, name: label, tabName: label,
+        children: mine.map((a) => agentCardId(a.address)),
         branch: lead?.branch ?? s.branch, cwd: lead?.cwd ?? s.folder,
         status: tb.status, active: s.active && tb.active, settled: tb.settled,
-        changed: tb.changed_at ?? 0, agents: ag.filter((a) => a.tab === tb.id), panes: tp.length,
+        changed: tb.changed_at ?? 0, agents: mine, panes: tp.length,
       });
     }
   }
@@ -141,6 +203,7 @@ export default class Board extends View {
     this.justDropped = false;
     this.pending = null; // { status, known: Set } after "+"
     this.size = { width: 1200, height: 800 };
+    this.resizedAt = Date.now(); // the first real size arrives after the first render
     if (!checking()) cx.timer.after(30, () => this.focus.focus());
     cx.timer.every(60000, (cx) => cx.notify()); // "3h" labels
   }
@@ -167,6 +230,7 @@ export default class Board extends View {
     if (!it) return;
     run("space.select", { id: it.space.id });
     run("tab.select", { id: it.tab.id });
+    if (it.kind === "agent") run("agent.focus", { terminal: it.agent.address });
     this.dismiss();
   }
 
@@ -571,7 +635,7 @@ export default class Board extends View {
       .child(h_flex().gap(8).items_center().flex_none()
         .child(svg(ic("board")).size(15).text_color(c.muted))
         .child(div().text_size(14).font_semibold().text_color(c.fg).child("Board"))
-        .child(div().text_size(11.5).text_color(c.dim).child(`${total} tabs`)))
+        .child(div().text_size(11.5).text_color(c.dim).child(`${total} ${this.b.perAgent ? "cards" : "tabs"}`)))
       .child(h_flex().w(300).h(30).px(10).gap(8).items_center().rounded(8).bg(c.field).border_1().border_color(this.searchFocused ? c.accent + "88" : "#00000000")
         .child(svg(ic("search")).size(13).text_color(c.dim))
         .child(Input.new(this.search).flex_1().h(28).text_size(12.5).text_color(c.fg).bg("#00000000").border_0())
@@ -580,7 +644,7 @@ export default class Board extends View {
       .child(div().flex_1())
       .child(div().text_size(11).text_color(c.dim).child("Drag or use the keyboard · ? for keys"))
       .child(this.iconButton(c, "keys", "keyboard", "Keyboard shortcuts (?)", () => this.openPanel("keys"), this.panel === "keys"))
-      .child(this.iconButton(c, "filter", "filter", "Filter", () => this.openPanel("filter"), this.panel === "filter" || this.b.filter !== "all" || this.b.hideEmpty))
+      .child(this.iconButton(c, "filter", "filter", "Filter", () => this.openPanel("filter"), this.panel === "filter" || this.b.filter !== "all" || this.b.hideEmpty || this.b.perAgent))
       .child(this.iconButton(c, "settings", "settings", "Board settings", () => this.openPanel("settings"), this.panel === "settings"))
       .child(this.iconButton(c, "close", "x", "Close (Esc)", () => this.dismiss()));
   }
@@ -623,11 +687,13 @@ export default class Board extends View {
     const lineBefore = over && !noop && t.index < others.length ? others[t.index] : null;
     const lineAfter = over && !noop && t.index >= others.length && others.length ? others[others.length - 1] : null;
     const tracking = Boolean(this.press);
-    return v_flex().id(`col-${st.id}`).w(width).flex_none().h_full().min_h(0).rounded(10).overflow_hidden()
+    return this.slide(v_flex().id(`col-${st.id}`).w(width).flex_none().h_full().min_h(0).rounded(10).overflow_hidden())
       .bg(over ? st.color + "14" : c.col)
       .border_1().border_color(over ? st.color + "88" : c.border)
       .when(tracking, (el) => el.on_window_mouse_move((e) => { this.rects.cols[st.id] = e.bounds; }))
-      .child(div().h(2).flex_none().bg(st.color).opacity(over ? 1 : 0.85))
+      .child(div().h(2).w_full().flex_none().bg(st.color).opacity(over ? 1 : 0.85))
+      // The content keeps its final width while the column slides open, so it is uncovered, not reflowed.
+      .child(v_flex().w(width - 2).flex_1().min_h(0)
       .child(h_flex().id(`head-${st.id}`).h(40).flex_none().pl(12).pr(6).gap(8).items_center().border_b(1).border_color(c.border)
         .on_click((e, cx) => { if (e.click_count === 2 && !this.drag) { this.setCollapsed(st.id, true); cx.notify(); } })
         .child(svg(ic(st.icon)).size(14).text_color(st.color))
@@ -644,10 +710,10 @@ export default class Board extends View {
           .child(over ? "Release to move here" : (this.query ? "No matches" : "Empty"))))
         .when(ids.length > 0 && others.length === 0 && over, (el) => el.child(div().h(2).mx(4).rounded(1).bg(st.color)))
         .children(ids.map((id) => this.card(c, byId.get(id), st, agentsBy.get(id) ?? [], id === lineBefore ? "top" : (id === lineAfter ? "bottom" : null))))
-        .child(div().h(24).flex_none()));
+        .child(div().h(24).flex_none())));
   }
 
-  // A folded column: a thin rail with its icon, count, a needs-you dot and its name running down.
+  // A folded column: a thin rail with its icon, count and a needs-you dot; its name is in the tooltip.
   // It is still a drop target (cards land at its end); clicking it opens it again.
   rail(c, st, ids, agentsBy) {
     const t = this.target;
@@ -655,8 +721,8 @@ export default class Board extends View {
     const tracking = Boolean(this.press);
     const u = ids.reduce((best, id) => { const x = urgency(agentsBy.get(id)); return x != null && (best == null || x < best) ? x : best; }, null);
     const working = u == null && ids.some((id) => (agentsBy.get(id) ?? []).some((a) => a.status === "working"));
-    const name = [...(st.name || "Untitled").toUpperCase()].slice(0, 18);
-    return v_flex().id(`col-${st.id}`).w(RAIL_W).flex_none().h_full().min_h(0).items_center().rounded(10).overflow_hidden()
+    // Same id as the open column, so collapsing slides one element's width down to the rail's.
+    return this.slide(v_flex().id(`col-${st.id}`).w(RAIL_W).flex_none().h_full().min_h(0).rounded(10).overflow_hidden())
       .bg(over ? st.color + "14" : c.col)
       .border_1().border_color(over ? st.color + "88" : c.border)
       .when(!this.drag, (el) => el.cursor_pointer().hover((s) => s.bg(c.hover))
@@ -664,15 +730,21 @@ export default class Board extends View {
       .when(tracking, (el) => el.on_window_mouse_move((e) => { this.rects.cols[st.id] = e.bounds; }))
       .on_click((_e, cx) => { if (this.drag || this.justDropped) return; this.setCollapsed(st.id, false); cx.notify(); })
       .child(div().h(2).w_full().flex_none().bg(st.color).opacity(over ? 1 : 0.85))
-      .child(v_flex().pt(10).gap(8).items_center().flex_none()
-        .child(svg(ic("unfold")).size(12).text_color(c.dim))
-        .child(svg(ic(st.icon)).size(14).text_color(st.color))
-        .child(div().px(5).h(16).flex().items_center().rounded(8).bg(c.field).text_size(10.5).text_color(c.muted).child(String(ids.length)))
-        .when(u != null, (el) => el.child(div().size(7).rounded(4).bg(u === 0 ? c.t.blocked : c.t.done)))
-        .when(working, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).text_color(c.t.working).spin(900))))
-      .child(v_flex().pt(10).items_center().overflow_hidden()
-        .children(name.map((ch) => div().h(ch === " " ? 6 : 13).text_size(10.5).font_semibold().text_color(over ? st.color : c.muted).child(ch === " " ? "" : ch))))
-      .when(over, (el) => el.child(div().flex_1()).child(div().pb(12).text_size(10).text_color(st.color).child("Drop")));
+      // Pinned to the rail's width, so the marks stay put while the column narrows around them.
+      .child(v_flex().w(RAIL_W - 2).flex_1().min_h(0).items_center()
+        .child(v_flex().pt(10).gap(8).items_center().flex_none()
+          .child(svg(ic("unfold")).size(12).text_color(c.dim))
+          .child(svg(ic(st.icon)).size(14).text_color(st.color))
+          .child(div().px(5).h(16).flex().items_center().rounded(8).bg(c.field).text_size(10.5).text_color(c.muted).child(String(ids.length)))
+          .when(u != null, (el) => el.child(div().size(7).rounded(4).bg(u === 0 ? c.t.blocked : c.t.done)))
+          .when(working, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).text_color(c.t.working).spin(900))))
+        .when(over, (el) => el.child(div().flex_1()).child(div().pb(12).text_size(10).text_color(st.color).child("Drop"))));
+  }
+
+  // Width changes slide, except right after the board is measured or the window resizes:
+  // then columns snap to fit instead of trailing the window edge.
+  slide(el) {
+    return Date.now() - this.resizedAt < 350 ? el : el.transition("width", SLIDE);
   }
 
   leadIcon(c, sp) {
@@ -680,15 +752,13 @@ export default class Board extends View {
     if (sp.status === "working") return svg("mods/workspace-chrome/spinner.svg").size(13).flex_none().text_color(t.working).spin(900);
     if (sp.status === "blocked") return svg(ic("circle-alert")).size(13).flex_none().text_color(t.blocked);
     if (sp.status === "done") return svg(ic("circle-check")).size(13).flex_none().text_color(t.done);
+    if (sp.kind === "agent") return programIcon(sp.agent.program, 13, c.muted);
     return svg(ic(sp.branch ? "git-branch" : "folder")).size(13).flex_none().text_color(c.dim);
   }
 
-  avatar(it) {
+  avatar(c, it) {
     const sp = it.space;
-    const colors = shared("space.colors") ?? {};
-    const key = colors[sp.id] ?? "ansi6";
-    const fill = key.startsWith("#") ? key : (MARK[key] ?? "#22a99a");
-    return h_flex().size(16).flex_none().rounded(4).bg(fill).items_center().justify_center().text_size(9.5).font_bold().text_color("#ffffff").tooltip(`Space: ${sp.name}`).child(initial(sp.name));
+    return div().id(`mark-${it.id}`).flex_none().tooltip(`Space: ${sp.name}`).child(spaceMark(sp, c.t, 16));
   }
 
   cardBody(c, sp, st, list, { ghost = false } = {}) {
@@ -702,10 +772,19 @@ export default class Board extends View {
     const changed = sp.changed;
     const sorted = [...list].sort((a, z) => (RANK[a.status] ?? 9) - (RANK[z.status] ?? 9));
     const open = !ghost && this.expanded[sp.id];
+    const isAgent = sp.kind === "agent";
+    // Under the name: its own name when renamed, then (for an agent) its tab, its space, its branch.
+    const prog = isAgent ? sp.agent.program : null;
+    const meta = [
+      alias ? sp.name : null,
+      isAgent && sp.tabName !== name && sp.tabName !== sp.name ? sp.tabName : null,
+      spacesMany ? sp.space.name : null,
+      sp.branch && sp.branch !== name ? sp.branch : null,
+    ].filter(Boolean);
     return v_flex().gap(4)
       .child(h_flex().h(24).gap(8).items_center()
         .child(this.leadIcon(c, sp))
-        .child(this.avatar(sp))
+        .child(this.avatar(c, sp))
         .when(renaming, (el) => el.child(Input.new(this.renaming.input).flex_1().h(24).px(6).rounded(5).bg(c.bg).border_1().border_color(c.accent).text_size(12.8).text_color(c.fg)))
         .when(!renaming, (el) => el.child(div().id(`title-${sp.id}`).flex_1().min_w(0).truncate().text_size(12.8).text_color(sp.status === "idle" && !sp.active ? c.muted : c.fg)
           .when(Boolean(alias), (x) => x.font_medium())
@@ -718,14 +797,15 @@ export default class Board extends View {
           .on_click((_e, cx) => { cx.stop_propagation(); this.startRename(sp.id, cx); })
           .child(svg(ic("pencil")).size(11))))
         .when(!hovered && !renaming, (el) => el.child(div().flex_none().text_size(10.5).text_color(c.dim).child(ago(changed)))))
-      .when(Boolean(alias) || Boolean(sp.branch && sp.branch !== name) || spacesMany, (el) => el.child(h_flex().pl(45).gap(6).items_center().text_size(10.8).text_color(c.dim)
-        .when(Boolean(alias), (x) => x.child(div().flex_none().max_w(160).truncate().child(sp.name)))
-        .when(Boolean(alias) && (spacesMany || Boolean(sp.branch)), (x) => x.child("·"))
-        .when(spacesMany, (x) => x.child(div().flex_none().max_w(120).truncate().child(sp.space.name)))
-        .when(spacesMany && Boolean(sp.branch) && sp.branch !== name, (x) => x.child("·"))
-        .when(Boolean(sp.branch) && sp.branch !== name, (x) => x.child(div().min_w(0).truncate().child(sp.branch)))))
-      .when(list.length > 0, (el) => el.child(this.agentStrip(c, sp, sorted, open, ghost)))
-      .when(open, (el) => el.child(v_flex().pl(24).gap(1).children(sorted.map((a) => this.agentRow(c, a)))));
+      .when(meta.length > 0, (el) => el.child(h_flex().pl(isAgent ? 28 : 45).gap(6).items_center().text_size(10.8).text_color(c.dim)
+        .when(isAgent, (x) => x.child(div().id(`prog-${sp.id}`).w(11).flex_none().tooltip(prog?.name ?? "Agent").child(programIcon(prog, 11, c.dim))))
+        .children(meta.flatMap((m, i) => {
+          const last = i === meta.length - 1;
+          const seg = div().truncate().child(m);
+          return [...(i ? ["·"] : []), last ? seg.min_w(0) : seg.flex_none().max_w(140)];
+        }))))
+      .when(!isAgent && list.length > 0, (el) => el.child(this.agentStrip(c, sp, sorted, open, ghost)))
+      .when(open && !isAgent, (el) => el.child(v_flex().pl(24).gap(1).children(sorted.map((a) => this.agentRow(c, a)))));
   }
 
   agentStrip(c, sp, sorted, open, ghost) {
@@ -835,7 +915,7 @@ export default class Board extends View {
     return v_flex().id("ctx").absolute().left(Math.max(8, x)).top(Math.max(8, y)).w(W).p(5).gap(1).rounded(10)
       .bg(c.panel).border_1().border_color(c.border).shadow_xl()
       .on_mouse_down_out((_e, cx) => { this.menu = null; cx.notify(); })
-      .child(item("m-open", "open", "Open tab", () => this.open(sp.id), { hint: "↵" }))
+      .child(item("m-open", "open", sp.kind === "agent" ? "Open agent" : "Open tab", () => this.open(sp.id), { hint: "↵" }))
       .child(item("m-rename", "pencil", "Rename on board", (cx) => this.startRename(sp.id, cx), { hint: "R" }))
       .when(Boolean(card.alias), (el) => el.child(item("m-reset", "reset", `Use “${sp.name}”`, () => this.update((x) => { const k = { ...(x.cards[sp.id] ?? {}) }; delete k.alias; x.cards[sp.id] = k; }))))
       .child(item("m-pin", card.pinned ? "pin-off" : "pin", card.pinned ? "Unpin" : "Pin", () => this.setPinned(sp.id, !card.pinned), { hint: "P" }))
@@ -854,7 +934,7 @@ export default class Board extends View {
       .child(div().size(14).flex_none().rounded(7).border_1().border_color(b.filter === id ? c.accent : c.t.input)
         .when(b.filter === id, (el) => el.flex().items_center().justify_center().child(div().size(6).rounded(3).bg(c.accent))))
       .child(v_flex().child(div().text_size(12.5).text_color(c.fg).child(label)).child(div().text_size(11).text_color(c.dim).child(sub)));
-    return v_flex().id("filter-panel").absolute().top(48).right(52).w(280).p(8).gap(2).rounded(12)
+    return v_flex().id("filter-panel").absolute().top(48).right(52).w(300).p(8).gap(2).rounded(12)
       .bg(c.panel).border_1().border_color(c.border).shadow_xl()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .child(div().px(10).py(6).text_size(11).font_semibold().text_color(c.dim).child("Show"))
@@ -862,7 +942,16 @@ export default class Board extends View {
       .child(opt("agents", "With agents", "Tabs running at least one agent"))
       .child(opt("attention", "Needs you", "Blocked or finished while you were away"))
       .child(div().h(1).my(6).bg(c.border))
+      .child(this.toggleRow(c, "per-agent", "A card per agent", b.perAgent, () => this.setPerAgent(!b.perAgent),
+        "Move a tab's agents to different columns"))
       .child(this.toggleRow(c, "hide-empty", "Hide empty columns", b.hideEmpty, () => this.update((x) => { x.hideEmpty = !x.hideEmpty; })));
+  }
+
+  // The selection and any open agent lists belong to the old cards, so they start over.
+  setPerAgent(on) {
+    this.update((x) => { x.perAgent = on; });
+    this.sel = null;
+    this.expanded = {};
   }
 
   keysPanel(c) {
@@ -879,11 +968,14 @@ export default class Board extends View {
           .child(div().flex_1().min_w(0).text_size(12).text_color(c.muted).child(label))))));
   }
 
-  toggleRow(c, id, label, on, action) {
-    return h_flex().id(id).h(34).px(10).gap(10).items_center().rounded(8).cursor_pointer().hover((s) => s.bg(c.hover))
+  toggleRow(c, id, label, on, action, hint) {
+    // Grows with its text (a hint may wrap), so the hover background always covers it.
+    return h_flex().id(id).min_h(34).py(hint ? 7 : 0).flex_none().px(10).gap(10).items_center().rounded(8).cursor_pointer().hover((s) => s.bg(c.hover))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => { action(); cx.notify(); })
-      .child(div().flex_1().text_size(12.5).text_color(c.fg).child(label))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().text_size(12.5).text_color(c.fg).child(label))
+        .when(Boolean(hint), (el) => el.child(div().pt(1).text_size(11).text_color(c.dim).child(hint))))
       .child(div().w(30).h(18).flex_none().rounded(9).relative().bg(on ? c.accent : c.t.input)
         .child(div().absolute().top(2).left(on ? 14 : 2).size(14).rounded(7).bg(on ? c.t.accent_foreground : c.muted).transition("left", 140)));
   }
@@ -946,10 +1038,11 @@ export default class Board extends View {
           .child(svg(ic("reset")).size(12)).child("Restore defaults"))));
   }
 
-  // New spaces (and the one "+" just made) get a status the first time the board sees them.
+  // New tabs and agents (and the tab "+" just made) get a status the first time the board sees them.
   adopt(b, list) {
     let changed = false;
     const next = JSON.parse(JSON.stringify(b));
+    const placed = new Map();
     if (this.pending && Date.now() - this.pending.at > 120000) this.pending = null;
     for (const sp of list) {
       if (this.pending && !this.pending.known.has(sp.id)) {
@@ -958,7 +1051,7 @@ export default class Board extends View {
         this.pending = null;
         changed = true;
       } else if (!next.cards[sp.id]) {
-        next.cards[sp.id] = { status: next.landing };
+        seedCard(next, sp, placed);
         changed = true;
       }
     }
@@ -971,7 +1064,7 @@ export default class Board extends View {
     if (b.filter === "attention" && !list.some((a) => a.status === "blocked" || a.status === "done")) return false;
     const q = this.query.trim().toLowerCase();
     if (!q) return true;
-    const hay = [b.cards[sp.id]?.alias, sp.name, sp.branch, sp.cwd, sp.space.name, sp.space.machine, ...sp.agents.map((a) => a.program?.name)].filter(Boolean).join(" ").toLowerCase();
+    const hay = [b.cards[sp.id]?.alias, sp.name, sp.tabName, sp.branch, sp.cwd, sp.space.name, sp.space.machine, ...sp.agents.map((a) => a.program?.name)].filter(Boolean).join(" ").toLowerCase();
     return q.split(/\s+/).every((w) => hay.includes(w));
   }
 
@@ -1016,7 +1109,15 @@ export default class Board extends View {
       .relative().size_full().rounded(14).overflow_hidden()
       .bg(c.bg).border_1().border_color(c.border).text_color(c.fg)
       .when(Boolean(this.drag), (el) => el.cursor_grabbing())
-      .on_size_change((size, cx) => { const z = this.zoom(); this.size = { width: size.width / z, height: size.height / z }; cx.notify(); })
+      .on_size_change((size, cx) => {
+        const z = this.zoom();
+        const next = { width: size.width / z, height: size.height / z };
+        if (next.width === this.size.width && next.height === this.size.height) return;
+        this.size = next;
+        this.resizedAt = Date.now();
+        cx.timer.after(400, (cx) => cx.notify()); // turn the slide back on once the size settles
+        cx.notify();
+      })
       .on_mouse_move((e) => { if (e.bounds) this.rects.root = e.bounds; })
       .when(Boolean(this.press), (el) => el
         .on_window_mouse_move((e, cx) => this.windowMove(e, cx))

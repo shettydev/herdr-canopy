@@ -3,7 +3,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, exec, appHome, checking } from "herdr";
-import { isJcodeAgent, resolveAgentDisplay } from "./label.js";
+import { isJcodeAgent, resolveAgentDisplay, boardAlias } from "./label.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -290,10 +290,14 @@ export default class Agents extends View {
     // Read the pane snapshot once: every host read copies the whole list into JS.
     const leads = leadPanes(panes());
     const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
+    // A name given on the Workspace Board wins over both.
+    const board = shared("board");
     const displays = new Map(list.map(a => {
       const tab = tabs.get(a.tab);
       const many = tabCounts.get(a.tab) > 1;
-      return [a.address, resolveAgentDisplay({ agent: a, tab, lead: leads.get(a.tab), many, jcode: this.jcode?.[a.address] })];
+      const d = resolveAgentDisplay({ agent: a, tab, lead: leads.get(a.tab), many, jcode: this.jcode?.[a.address] });
+      const alias = boardAlias(board, a, many);
+      return [a.address, alias ? { ...d, label: alias } : d];
     }));
     const label = (a) => displays.get(a.address).label;
     const detail = new Map(list.map(a => [a.address, /^\d+$/.test(label(a)) ? null : label(a)]));

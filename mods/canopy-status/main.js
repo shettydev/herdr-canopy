@@ -1,25 +1,23 @@
 import { View, div, svg } from "gpui-kit";
 import { Button, h_flex } from "gpui-base";
-import { spaces, agents, theme, run, window, keys, exec, checking, shared, setShared } from "herdr";
+import { spaces, agents, theme, run, window, keys, exec, checking, shared, setShared, props, nextCommand } from "herdr";
+import { USAGE_SCRIPT, parseClaudeUsage, ago, timeLeft } from "./usage.js";
+import { Scanner, PortsPopup, portsButton, togglePopup, scannable } from "./ports-ui.js";
 
-// Clone of the shipped workspace-status bar, plus a Claude usage chip at the bottom right.
-// It polls `jcode usage --json` (jcode already holds the Claude OAuth login and reads the
-// same limits Claude Code shows). Time left is computed from resets_at on every render.
+// Clone of the shipped workspace-status bar, plus a Ports button and a Claude usage chip
+// at the bottom right. Time left is computed on every render.
+//
+// The chip shows Claude's plan limits as Claude Code's own `/usage` reports them, checked in
+// the background with `claude -p /usage` (see usage.js): when the bar starts, every
+// CHECK_MS while the window shows, and on the refresh button. The last numbers persist in
+// shared "claude.usage", so the chip paints them at once on the next start too.
 
-const POLL_MS = 120000;
+const CHECK_MS = 120000;
+const MAX_BACKOFF_MS = 30 * 60000; // after failures: 4, 8, 16, then 30 minutes
 const TICK_MS = 30000;
+const PORTS_MS = 4000;
 const SPIN_MS = 900; // one full turn of the refresh icon
-
-export function parseUsage(json) {
-  const p = (json.providers || []).find((x) => /^anthropic/i.test(x.provider_name || ""));
-  if (!p) return { error: "Claude isn't connected in jcode (run: jcode login)" };
-  if (p.error) return { error: String(p.error) };
-  const pick = (re) => {
-    const l = (p.limits || []).find((x) => re.test(x.name || ""));
-    return l ? { pct: l.usage_percent, resets_at: l.resets_at } : null;
-  };
-  return { five: pick(/5-hour/i), seven: pick(/7-day/i), account: p.provider_name };
-}
+const RESULT_MS = 2400; // how long the button shows what a click found
 
 export default class MyStatus extends View {
   // The palette key as actually bound, not a hardcoded one; without a
@@ -34,91 +32,143 @@ export default class MyStatus extends View {
   }
 
   init(_props, cx) {
+    // The Ports popup is this mod too, opened by the bar's Ports button.
+    if (props()?.view === "ports") {
+      this.popup = new PortsPopup();
+      this.popup.init(cx);
+      return;
+    }
+    this.ports = new Scanner();
+    this.result = null; // what the last click found: "updated" | "failed"
+    this.nextCheckAt = 0;
+    this.failures = 0;
     if (checking()) return;
     this.refresh(cx);
-    cx.timer.every(POLL_MS, (cx) => this.refresh(cx));
-    cx.timer.every(TICK_MS, (cx) => cx.notify()); // countdowns
+    // Countdowns, and the next check when it's due. Only while the window shows: nobody reads
+    // a hidden bar, and the first tick after it shows again catches up.
+    cx.timer.every(TICK_MS, (cx) => {
+      if (window()?.visible !== false && Date.now() >= this.nextCheckAt) this.refresh(cx);
+      cx.notify();
+    });
+    this.pollPorts(cx, true);
+    cx.timer.every(PORTS_MS, (cx) => { if (window()?.visible !== false) this.pollPorts(cx); });
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "ports" && scannable()) togglePopup(this.ports);
+      }
+    });
   }
 
-  // Polled every POLL_MS and on demand from the refresh button. One fetch at a time:
-  // a click while one is running is ignored, and the button shows it is working.
-  // A manual refresh also holds the spinner for one full turn, even when the fetch is instant,
-  // and confirms with a brief check mark when the numbers came back.
+  close(cx) {
+    this.popup?.close(cx);
+  }
+
+  pollPorts(cx, force = false) {
+    cx.spawn(async (cx) => { if (await this.ports.poll(force)) cx.notify(); });
+  }
+
+  // One check at a time. A click holds the spinner for one full turn, then shows a check mark
+  // or, when it failed, the reason. A failure keeps the last good numbers (marked stale) and
+  // waits longer before the next automatic check.
   refresh(cx, manual = false) {
-    if (this.loading) return;
-    this.loading = true;
-    this.updated = false;
+    if (this.busy) return;
+    this.busy = true;
+    if (manual) { this.loading = true; this.result = null; }
     cx.notify();
     cx.spawn(async (cx) => {
       const started = Date.now();
       let next;
       try {
-        const r = await exec("jcode", ["usage", "--json"], { timeout: 30000 });
-        next = parseUsage(JSON.parse(r.stdout));
+        const r = await exec("sh", ["-c", USAGE_SCRIPT], { timeout: 60000 });
+        next = r.code === 127 ? { error: "Claude Code isn't installed (the `claude` command wasn't found)" }
+          : r.code !== 0 && !r.stdout.trim() ? { error: (r.stderr.trim().split("\n").pop() || `claude exited with ${r.code}`) }
+          : parseClaudeUsage(r.stdout);
       } catch (e) {
-        next = { error: `jcode usage failed: ${e?.message ?? e}` };
+        next = { error: `claude /usage didn't run: ${e?.message ?? e}` };
       }
       const prev = shared("claude.usage");
-      // Keep the last good numbers through a transient failure.
-      setShared("claude.usage", next.error && prev && !prev.error ? { ...prev, stale: true, fetchedAt: prev.fetchedAt } : { ...next, fetchedAt: Date.now() });
-      if (manual) await cx.sleep(Math.max(0, SPIN_MS - (Date.now() - started)));
+      const good = prev && !prev.error && prev.source === "claude" ? prev : null;
+      setShared("claude.usage", next.error
+        ? (good ? { ...good, stale: true, failure: next.error } : { source: "claude", error: next.error })
+        : { source: "claude", ...next, fetchedAt: Date.now() });
+      this.failures = next.error ? this.failures + 1 : 0;
+      this.nextCheckAt = Date.now() + (this.failures ? Math.min(MAX_BACKOFF_MS, CHECK_MS * 2 ** this.failures) : CHECK_MS);
+      if (manual) {
+        await cx.sleep(Math.max(0, SPIN_MS - (Date.now() - started)));
+        this.result = next.error ? "failed" : "updated";
+      }
       this.loading = false;
-      this.updated = manual && !next.error;
+      this.busy = false;
       cx.notify();
-      if (this.updated) {
-        await cx.sleep(1400);
-        this.updated = false;
-        cx.notify();
+      if (manual) {
+        const shown = this.result;
+        await cx.sleep(RESULT_MS);
+        if (this.result === shown) { this.result = null; cx.notify(); }
       }
     });
   }
 
-  // One usage window: "5h [bar] 15% · 4h 40m".
+  // One limit: "5h [bar] 47% · 3h 11m", the bar and number in `blocked` from 80%.
   win(t, name, w) {
-    const BAR = 54;
     const used = w ? Math.min(100, Math.max(0, w.pct)) : 0;
     const color = used >= 80 ? t.blocked : t.accent;
+    const W = 54;
     return h_flex().gap(6).items_center()
       .child(name)
-      .child(div().w(BAR).h(5).rounded(3).bg(t.border)
-        .child(div().w(used > 0 ? Math.max(3, (BAR * used) / 100) : 0).h(5).rounded(3).bg(color)))
-      .child(div().text_color(used >= 80 ? t.blocked : t.foreground).child(w ? `${Math.round(used)}%` : "?"))
-      .child(div().text_color(t.dim).child(w ? `· ${timeLeft(w.resets_at)}` : ""));
+      .child(div().w(W).h(5).rounded(3).bg(t.border)
+        .child(div().w(used > 0 ? Math.max(3, (W * used) / 100) : 0).h(5).rounded(3).bg(color)))
+      .child(div().text_color(used >= 80 ? t.blocked : t.foreground).child(w ? `${Math.round(w.pct)}%` : "?"))
+      .when(Boolean(w?.resets_at), (el) => el.child(div().text_color(t.dim).child(`· ${timeLeft(w.resets_at)}`)));
+  }
+
+  // Every limit /usage reported, with when each resets, and how fresh the numbers are.
+  details(u) {
+    if (!u) return "Claude plan usage: checking…";
+    if (u.error) return `Claude plan usage unavailable. ${u.error}`;
+    const line = (name, w) => w && `${name}: ${Math.round(w.pct)}% used${w.resets_at ? `, resets in ${timeLeft(w.resets_at)}` : ""}`;
+    return [
+      "Claude plan usage, from Claude Code's /usage",
+      line("Current session (5 hours)", u.five),
+      line("This week, all models", u.seven),
+      ...(u.models ?? []).map((m) => line(`This week, ${m.name}`, m)),
+      u.stale ? `The last check failed (${u.failure}); these numbers are from ${ago(u.fetchedAt)}.`
+        : u.fetchedAt ? `Checked ${ago(u.fetchedAt)}.` : "",
+    ].filter(Boolean).join("\n");
   }
 
   chip(t) {
     const u = shared("claude.usage");
     return h_flex().id("claude-usage").gap(12).items_center()
-      .tooltip("Claude usage: percent used and time until reset (5-hour and 7-day windows)")
+      .tooltip(this.details(u))
       .child("Claude")
-      .when(!u, (el) => el.child("…"))
+      .when(!u, (el) => el.child(div().text_color(t.dim).child("…")))
       .when(Boolean(u?.error), (el) => el.child(div().text_color(t.blocked).child("usage unavailable")))
       .when(Boolean(u && !u.error), (el) => el.child(this.win(t, "5h", u.five)).child(this.win(t, "7d", u.seven)));
   }
 
   refreshButton(t) {
     const u = shared("claude.usage");
-    const age = u?.fetchedAt ? ago(u.fetchedAt) : null;
     const done = t.done ?? t.ansi2;
-    const label = this.loading ? "Refreshing Claude usage…"
-      : this.updated ? "Claude usage updated"
-      : u?.stale ? `Refresh Claude usage (showing older numbers${age ? `, last updated ${age}` : ""})`
-      : age ? `Refresh Claude usage (updated ${age})` : "Refresh Claude usage";
+    const label = this.loading ? "Checking Claude usage…"
+      : this.result === "updated" ? "Claude usage updated"
+      : this.result === "failed" ? `Couldn't check Claude usage: ${u?.failure ?? u?.error ?? "unknown error"}`
+      : `Check Claude usage now${u?.fetchedAt ? ` (checked ${ago(u.fetchedAt)})` : ""}`;
+    const tint = this.loading ? t.accent : this.result === "updated" ? done : this.result === "failed" ? t.blocked : null;
     return Button.new("claude-usage-refresh").size(20).flex_none().flex().items_center().justify_center().rounded(5)
-      .text_color(this.loading ? t.accent : this.updated ? done : t.muted)
-      .when(this.loading, (el) => el.bg(t.accent + "24"))
-      .when(!this.loading && this.updated, (el) => el.bg(done + "24"))
+      .text_color(tint ?? t.muted)
+      .when(Boolean(tint), (el) => el.bg(tint.slice(0, 7) + "24"))
       .disabled(Boolean(this.loading))
       .when(!this.loading, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .focus((s) => s.bg(t.selected).text_color(t.foreground))
       .accessibility_label(label).tooltip(label)
       .on_click((_e, cx) => this.refresh(cx, true))
-      .child(this.updated && !this.loading
-        ? svg("mods/canopy-status/check.svg").size(12).flex_none()
-        : svg("mods/canopy-status/refresh.svg").size(12).flex_none().when(Boolean(this.loading), (el) => el.spin(SPIN_MS)));
+      .child(svg(`mods/canopy-status/${this.result === "updated" && !this.loading ? "check" : "refresh"}.svg`).size(12).flex_none()
+        .when(Boolean(this.loading), (el) => el.spin(SPIN_MS)));
   }
 
-  render() {
+  render(cx) {
+    if (this.popup) return this.popup.render(cx);
     const t = theme();
     const space = spaces().find(s => s.active);
     const list = agents();
@@ -130,30 +180,11 @@ export default class MyStatus extends View {
       .child(h_flex().gap(6).items_center().child(div().size(6).rounded(3).bg(t.dim)).child(`${list.length} agents`)
         .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`· ${needs} needs you`))))
       .child(div().flex_1())
+      .when(scannable(), (el) => el.child(portsButton(t, this.ports)))
       .child(h_flex().id("open-board").gap(6).items_center().cursor_pointer().text_color(t.muted).hover((s) => s.text_color(t.foreground))
         .tooltip("Workspace board (⌘⇧B)").on_click(() => run("mod.open", { name: "board" }))
         .child(svg("mods/board/icons/board.svg").size(13)).child("Board"))
       .child(h_flex().gap(4).items_center().child(this.chip(t)).child(this.refreshButton(t)))
       .child(div().id("palette").text_color(t.dim).on_click(() => run("app.palette")).child(this.hint(t)));
   }
-}
-
-// "just now", "5m ago", "2h ago"
-function ago(ms) {
-  const m = Math.floor((Date.now() - ms) / 60000);
-  if (m < 1) return "just now";
-  if (m < 60) return `${m}m ago`;
-  return `${Math.floor(m / 60)}h ago`;
-}
-
-// "4h 50m", "3d 22h", "12m", "now"
-function timeLeft(iso) {
-  const ms = Date.parse(iso) - Date.now();
-  if (!Number.isFinite(ms)) return "?";
-  if (ms <= 0) return "now";
-  const m = Math.floor(ms / 60000);
-  const d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60), mm = m % 60;
-  if (d > 0) return `${d}d ${h}h`;
-  if (h > 0) return `${h}h ${mm}m`;
-  return `${mm}m`;
 }

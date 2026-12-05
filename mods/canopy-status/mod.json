@@ -3,5 +3,8 @@
   "cloned_from": {
     "name": "workspace-status",
     "version": "0.1.16"
-  }
+  },
+  "palette": [
+    { "title": "Show ports", "command": "canopy-status.ports", "words": "listening servers localhost network dev server" }
+  ]
 }

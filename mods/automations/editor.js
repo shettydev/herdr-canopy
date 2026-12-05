@@ -2,7 +2,7 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
 import { appHome, exec, theme, settings, readTextFile, notify, run, props } from "herdr";
 import * as fs from "fs/promises";
-import { CHROME_ICON, sendRunnerCommand } from "./utils.js";
+import { bunCommand, CHROME_ICON, sendRunnerCommand } from "./utils.js";
 
 export class FileEditorController {
   constructor(filePath, title) {
@@ -92,7 +92,7 @@ export class FileEditorController {
         if (this.filePath.startsWith(appHome())) {
           await fs.writeFile(this.filePath, content, "utf8");
         } else {
-          const r = await exec("bun", [
+          const r = await exec(await bunCommand(), [
             "-e",
             `const fs = require("node:fs"); const p = require("node:path"); fs.mkdirSync(p.dirname(process.argv[1]), { recursive: true }); fs.writeFileSync(process.argv[1], process.argv[2], "utf8");`,
             this.filePath,

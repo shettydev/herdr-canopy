@@ -21,6 +21,16 @@ import {
 import { createPerRunWorktree } from "../../lib/worktree.ts";
 import { parseDurationMs, parseFrontmatter } from "../../lib/yaml.ts";
 
+function parseAgent(raw: unknown): { key: string; name: string; argv: string[] } | null {
+  if (!raw || typeof raw !== "object") return null;
+  const { key, name, argv } = raw as Record<string, unknown>;
+  if (typeof key !== "string" || !key.trim() || typeof name !== "string" || !name.trim()) return null;
+  if (!Array.isArray(argv) || argv.length === 0 || !argv.every((arg) => typeof arg === "string") || !String(argv[0]).trim()) {
+    return null;
+  }
+  return { key: key.trim(), name: name.trim(), argv: argv as string[] };
+}
+
 function sanitizeTerminalName(s: string): string {
   const clean = s.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
   return (clean || "auto").slice(0, 32);
@@ -191,7 +201,9 @@ function buildPrompt(opts: {
       "- `STATUS: report` (if you have findings/output to review)",
       "- `STATUS: needs-you` (if you need a human decision or intervention)",
       "Followed by a concise Markdown summary.",
-      `If you learned lasting context for future runs, append a brief note to ${opts.memoryFile} (or include a \`## Memory\` section in result.md).`,
+      ...(opts.memoryFile
+        ? [`If you learned lasting context for future runs, append a brief note to ${opts.memoryFile} (or include a \`## Memory\` section in result.md).`]
+        : []),
     ].join("\n"),
   );
 
@@ -362,8 +374,18 @@ const botAction: ActionModule = {
   id: "bot",
 
   async run(ctx: ModuleContext, cfg: Record<string, unknown>, event: TriggerEvent): Promise<RunHandle> {
+    const agent = cfg.agent === undefined ? null : parseAgent(cfg.agent);
     const botId = String(cfg.bot || "").trim();
-    if (!botId) {
+    if (cfg.agent !== undefined && !agent) {
+      return {
+        done: Promise.resolve({
+          status: "error",
+          summary: "Automation action has an invalid `agent` (needs key, name and argv)",
+          source: "runner",
+        }),
+      };
+    }
+    if (!agent && !botId) {
       return {
         done: Promise.resolve({
           status: "error",
@@ -377,13 +399,16 @@ const botAction: ActionModule = {
     const runDir = ctx.runDir || path.join(ctx.dataDir, "runs", runId);
     const resultPath = path.join(runDir, "result.md");
     const promptPath = path.join(runDir, "prompt.md");
-    const sessionMode = String(cfg.session || "fresh").toLowerCase();
+    // A chosen agent has no saved session or memory; every run starts fresh.
+    const sessionMode = agent ? "fresh" : String(cfg.session || "fresh").toLowerCase();
     const taskFrom = String(cfg.task_from || "").toLowerCase();
     const machine = ctx.automation.target.machine || null;
     const timeoutMs = parseDurationMs(ctx.automation.guards.timeout, 30 * 60_000);
 
-    const template = await readBotTemplate(ctx.coreHome, botId);
-    const memory = await readBotMemory(ctx.appHome, botId);
+    const template = agent
+      ? { exists: false, file: "", command: "", readonly: false, body: "" }
+      : await readBotTemplate(ctx.coreHome, botId);
+    const memory = agent ? { file: "", text: "" } : await readBotMemory(ctx.appHome, botId);
     const eventContext = taskFrom === "event" ? await collectEventContext(ctx, event) : "";
 
     // Determine target folder
@@ -504,7 +529,7 @@ const botAction: ActionModule = {
       machine,
     });
 
-    const termName = sanitizeTerminalName(`${botId}-${runId.slice(-6)}`);
+    const termName = sanitizeTerminalName(`${agent ? agent.key : botId}-${runId.slice(-6)}`);
     const hcArgs = [
       "run",
       "--bg",
@@ -525,7 +550,7 @@ const botAction: ActionModule = {
       "--label",
       `herdr.automation=${ctx.automation.id}`,
       "--label",
-      `herdr.bot=${botId}`,
+      agent ? `herdr.agent=${agent.key}` : `herdr.bot=${botId}`,
       "--label",
       `herdr.chain_depth=${chainDepth}`,
     ];
@@ -542,7 +567,10 @@ const botAction: ActionModule = {
       }
     }
 
-    if (!resumedViaArgv) {
+    if (agent) {
+      // Start the agent bare; the prompt is typed in once it is ready.
+      hcArgs.push("--", ...agent.argv);
+    } else if (!resumedViaArgv) {
       if (template.exists) {
         hcArgs.push(botId, prompt);
       } else {
@@ -558,7 +586,7 @@ const botAction: ActionModule = {
         branch,
         done: Promise.resolve({
           status: "error",
-          summary: `Failed to start bot "${botId}": ${(launched.stderr || launched.stdout).trim().slice(0, 200)}`,
+          summary: `Failed to start ${agent ? agent.name : `bot "${botId}"`}: ${(launched.stderr || launched.stdout).trim().slice(0, 200)}`,
           details: launched.stderr || launched.stdout,
           source: "runner",
         }),
@@ -591,8 +619,26 @@ const botAction: ActionModule = {
       };
     }
 
-    // If resumed via raw argv (no template task), wait briefly and send the prompt
-    if (resumedViaArgv || !firstMessageSent) {
+    if (agent) {
+      await ctx.hc(["wait", address, "--timeout", "20"], { timeout: 25_000 }).catch(() => {});
+      const sent = await ctx.hc(["send", address, prompt], { timeout: 30_000 });
+      if (sent.code !== 0) {
+        return {
+          terminal: address,
+          space: spaceId,
+          tab: tabId,
+          worktreePath,
+          branch,
+          done: Promise.resolve({
+            status: "error",
+            summary: `${agent.name} started but did not accept the task: ${(sent.stderr || sent.stdout).trim().slice(0, 200)}`,
+            details: sent.stderr || sent.stdout,
+            source: "runner",
+          }),
+        };
+      }
+    } else if (resumedViaArgv || !firstMessageSent) {
+      // If resumed via raw argv (no template task), wait briefly and send the prompt
       await ctx.hc(["wait", address, "--timeout", "20"], { timeout: 25_000 }).catch(() => {});
       await ctx.hc(["send", address, prompt], { timeout: 30_000 }).catch(() => {});
     }
@@ -615,7 +661,7 @@ const botAction: ActionModule = {
       initialTurn: 0,
       timeoutMs,
     }).then(async (outcome) => {
-      await finalizeBotMemoryAndSession(ctx, botId, address!, resultPath, memory.file);
+      if (!agent) await finalizeBotMemoryAndSession(ctx, botId, address!, resultPath, memory.file);
       return outcome;
     });
 

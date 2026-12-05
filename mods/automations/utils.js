@@ -1,5 +1,6 @@
-import { appHome, home, layout, exec, run, readTextFile, notify, focused, spaces } from "herdr";
+import { appHome, home, layout, exec, run, readTextFile, focused } from "herdr";
 import * as fs from "fs/promises";
+import { DAYS, readRecurringSchedule, WEEKDAYS } from "./schedule-form.js";
 
 export const ICON = (name) => `mods/automations/icons/${name}.svg`;
 export const CHROME_ICON = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -51,7 +52,13 @@ export function isRunnerAlive(state) {
 export async function sendRunnerCommand(cmd) {
   const line = JSON.stringify({ id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, at: Date.now(), ...cmd }) + "\n";
   await fs.mkdir(dataDir(), { recursive: true });
-  await fs.appendFile(`${dataDir()}/commands.jsonl`, line, "utf8");
+  const result = await exec(await bunCommand(), [
+    "-e",
+    'await require("node:fs/promises").appendFile(process.argv[1], process.argv[2], "utf8")',
+    `${dataDir()}/commands.jsonl`,
+    line,
+  ]);
+  if (result.code !== 0) throw new Error(result.stderr?.trim() || "Could not send the runner command.");
 }
 
 export async function toggleAutomationEnabled(file, nextEnabled) {
@@ -89,41 +96,64 @@ export function openFileInPane(file, title) {
   }
 }
 
-export async function createStarterAutomation() {
-  await fs.mkdir(automationsDir(), { recursive: true });
-  let idx = 1;
-  let id = "new-automation";
-  let file = `${automationsDir()}/${id}.md`;
-  while ((await readTextFile(file)) !== null) {
-    idx++;
-    id = `new-automation-${idx}`;
-    file = `${automationsDir()}/${id}.md`;
-  }
-  const activeSpace = spaces().find((s) => s.active);
-  const folder = activeSpace?.folder || "~/";
-  const starter = `---
-name: New automation${idx > 1 ? ` ${idx}` : ""}
-enabled: false
-triggers:
-  - schedule: { cron: "0 9 * * 1-5", timezone: Asia/Kolkata, grace: 4h }
-action: { bot: reviewer, session: fresh }
-target: { folder: ${folder}, worktree: per-run, machine: null }
-guards: { cooldown: 1h, max_per_day: 3, chain_depth: 2 }
-results: [inbox, notify]
----
-Inspect the repository and report anything actionable.
-If there is nothing worth acting on, write \`STATUS: nothing\` to \`$HERDR_RUN_DIR/result.md\` and stop.
-`;
-  await fs.writeFile(file, starter, "utf8");
-  await sendRunnerCommand({ type: "reload" }).catch(() => {});
-  openFileInPane(file, `${id}.md`);
-  notify({ title: "Created starter automation", body: `${id}.md`, level: "info", timeout: 2500 });
-  return file;
+export function openAutomationForm(file, name) {
+  const title = file ? `Edit ${name}` : "New automation";
+  run("tab.new", {
+    name: title,
+    mod: "automations",
+    props: { automationForm: true, ruleFile: file?.split("/").pop(), title },
+  });
 }
+
+export async function bunCommand() {
+  for (const candidate of [`${home()}/.bun/bin/bun`, "/opt/homebrew/bin/bun", "/usr/local/bin/bun"]) {
+    if (await fs.exists(candidate)) return candidate;
+  }
+  return "bun";
+}
+
+export async function automationFiles(operation, argument) {
+  const script = `${appHome()}/mods/automations/form-storage.js`;
+  const result = await exec(await bunCommand(), ["run", script, operation, automationsDir(), ...(argument ? [argument] : [])]);
+  if (result.code !== 0) throw new Error(result.stderr?.trim() || "Could not access automation files.");
+  return JSON.parse(result.stdout);
+}
+
+// Hands a request to a Bun script as a temporary JSON file, so text never goes through argv.
+async function withRequestFile(request, use) {
+  const dir = dataDir();
+  const file = `${dir}/.draft-${Date.now()}-${Math.random().toString(36).slice(2)}.json`;
+  await fs.mkdir(dir, { recursive: true });
+  try {
+    await fs.writeFile(file, JSON.stringify(request), "utf8");
+    return await use(file);
+  } finally {
+    await fs.unlink(file).catch(() => {});
+  }
+}
+
+export function writeAutomationForm(operation, request) {
+  return withRequestFile(request, (file) => automationFiles(operation, file));
+}
+
+export function openBotForm(id) {
+  const title = id ? `Edit ${id}` : "New bot";
+  run("tab.new", { name: title, mod: "automations", props: { botForm: true, botId: id, title } });
+}
+
+async function botScript(operation, argument) {
+  const script = `${appHome()}/mods/automations/bot-storage.js`;
+  const result = await exec(await bunCommand(), ["run", script, operation, templatesDir(), botsDir(), argument]);
+  if (result.code !== 0) throw new Error(result.stderr?.trim() || "Could not access the bot files.");
+  return JSON.parse(result.stdout);
+}
+
+export const readBotFile = (id) => botScript("read", id);
+export const writeBotForm = (operation, request) => withRequestFile(request, (file) => botScript(operation, file));
 
 export async function runLaunchAgentCli(action) {
   const script = `${automationsDir()}/lib/launchagent.ts`;
-  const r = await exec("bun", ["run", script, action], { timeout: 20_000 });
+  const r = await exec(await bunCommand(), ["run", script, action], { timeout: 20_000 });
   try {
     return JSON.parse(r.stdout || "{}");
   } catch {
@@ -170,10 +200,17 @@ export function describeTriggers(triggers) {
   return triggers
     .map((tr) => {
       if (tr.id === "schedule") {
-        if (tr.cfg?.cron) return String(tr.cfg.cron);
         if (tr.cfg?.every) return `every ${tr.cfg.every}`;
         if (tr.cfg?.once || tr.cfg?.at) return `once ${String(tr.cfg.once || tr.cfg.at).slice(0, 16)}`;
-        if (tr.cfg?.preset || tr.cfg?.value) return String(tr.cfg.preset || tr.cfg.value);
+        const expr = tr.cfg?.cron || tr.cfg?.preset || tr.cfg?.value;
+        if (expr) {
+          const schedule = readRecurringSchedule(String(expr));
+          if (!schedule) return String(expr);
+          const { days, time, period } = schedule;
+          const dayLabel = days.length === 7 ? "Daily" :
+            days.join() === WEEKDAYS.join() ? "Weekdays" : days.map((day) => DAYS[day][0]).join(", ");
+          return `${dayLabel} at ${time} ${period}`;
+        }
         return "schedule";
       }
       if (tr.id === "agent") {

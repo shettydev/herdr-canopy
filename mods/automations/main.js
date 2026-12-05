@@ -1,18 +1,22 @@
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { Button, v_flex, h_flex } from "gpui-base";
 import { checking, notify, props, run, terminals, theme, watchFolder, window } from "herdr";
 import { SidebarTabsController } from "./sidebar-tabs.js";
 import { FileEditorController } from "./editor.js";
+import { AutomationForm } from "./form.js";
+import { BotForm } from "./bot-form.js";
 import {
   CHROME_ICON,
   ICON,
+  automationFiles,
+  automationsDir,
   countdown,
-  createStarterAutomation,
   dataDir,
   describeTriggers,
   formatDuration,
   isNarrow,
   isRunnerAlive,
+  openAutomationForm,
   openFileInPane,
   outcomeMeta,
   readRunnerState,
@@ -25,7 +29,7 @@ import {
 export default class Automations extends View {
   init(_props, cx) {
     const p = props();
-    this.mode = p?.sidebarTabs ? "tabs" : p?.editFile ? "editor" : "panel";
+    this.mode = p?.sidebarTabs ? "tabs" : p?.automationForm ? "form" : p?.botForm ? "botForm" : p?.editFile ? "editor" : "panel";
     if (this.mode === "tabs") {
       this.tabs = new SidebarTabsController();
       if (!checking()) this.tabs.init(cx);
@@ -36,8 +40,20 @@ export default class Automations extends View {
       if (!checking()) this.editor.init(cx);
       return;
     }
+    if (this.mode === "form") {
+      this.form = new AutomationForm(p.ruleFile);
+      if (!checking()) this.form.init(cx);
+      return;
+    }
+    if (this.mode === "botForm") {
+      this.form = new BotForm(p.botId);
+      if (!checking()) this.form.init(cx);
+      return;
+    }
 
     this.state = null;
+    this.rules = null;
+    this.loadingRules = true;
     this.loading = true;
     this.expanded = new Set();
     this.showArchived = false;
@@ -47,11 +63,13 @@ export default class Automations extends View {
 
     if (checking()) {
       this.loading = false;
+      this.loadingRules = false;
       return;
     }
 
     this.refresh(cx);
     this.startWatch(cx);
+    this.watchRules(cx);
     cx.timer.every(15_000, (cx) => {
       if (window()?.visible === false) return;
       this.refresh(cx);
@@ -61,7 +79,9 @@ export default class Automations extends View {
   async close() {
     this.tabs?.close();
     this.editor?.close();
+    this.form?.close();
     this.watch?.cancel();
+    this.ruleWatch?.cancel();
   }
 
   startWatch(cx) {
@@ -86,6 +106,43 @@ export default class Automations extends View {
       this.state = await readRunnerState();
       this.loading = false;
       cx.notify();
+    });
+    this.refreshRules(cx);
+  }
+
+  watchRules(cx) {
+    cx.spawn(async (cx) => {
+      for (;;) {
+        try {
+          this.ruleWatch = watchFolder(automationsDir());
+          const changed = await this.ruleWatch;
+          if (!changed.length) break;
+          if (changed.some((file) => file === automationsDir() || file.endsWith(".md"))) this.refreshRules(cx);
+        } catch {
+          await cx.sleep(3000);
+        }
+      }
+    });
+  }
+
+  refreshRules(cx) {
+    const request = (this.ruleRequest ?? 0) + 1;
+    this.ruleRequest = request;
+    cx.spawn(async (cx) => {
+      try {
+        const rules = await automationFiles("list");
+        if (request !== this.ruleRequest) return;
+        this.rules = rules;
+        this.rulesError = null;
+      } catch (error) {
+        if (request !== this.ruleRequest) return;
+        this.rulesError = String(error?.message ?? error);
+      } finally {
+        if (request === this.ruleRequest) {
+          this.loadingRules = false;
+          cx.notify();
+        }
+      }
     });
   }
 
@@ -125,8 +182,7 @@ export default class Automations extends View {
 
   iconBtn(id, iconPath, tooltip, active, tone, onClick) {
     const t = theme();
-    return div()
-      .id(id)
+    return Button.new(id)
       .size(22)
       .flex_none()
       .flex()
@@ -137,6 +193,8 @@ export default class Automations extends View {
       .text_color(active ? (tone || t.accent) : t.muted)
       .when(active, (el) => el.bg((tone || t.accent) + "24"))
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .focus((s) => s.bg(t.selected).text_color(t.foreground))
+      .accessibility_label(tooltip)
       .tooltip(tooltip)
       .on_click((e, cx) => {
         cx.stop_propagation();
@@ -298,7 +356,7 @@ export default class Automations extends View {
       );
   }
 
-  renderAutomationRow(auto, t, liveSet, cx) {
+  renderAutomationRow(auto, t, liveSet, alive, cx) {
     const running = auto.runningRun;
     const isExpanded = this.expanded.has(auto.id);
     const lastStatus = auto.lastRun?.outcome?.status ?? null;
@@ -309,7 +367,7 @@ export default class Automations extends View {
       ? `Parse error: ${auto.parseError}`
       : running
         ? `Running · ${relativeTime(running.startedAt)}`
-        : [triggerSummary, nextText].filter(Boolean).join(" · ");
+        : [auto.enabled ? null : "Disabled", triggerSummary, nextText].filter(Boolean).join(" · ");
 
     const statusGlyph = running
       ? svg(CHROME_ICON("spinner")).size(12).flex_none().text_color(t.working).spin(900)
@@ -374,7 +432,7 @@ export default class Automations extends View {
                   .child(subline),
               ),
           )
-          .child(
+          .when(alive, (el) => el.child(
             running
               ? this.iconBtn(`auto-stop-${auto.id}`, ICON("stop"), "Stop run", true, t.blocked, (_e, cx) =>
                   this.doAsync("stop", () => sendRunnerCommand({ type: "kill-run", runId: running.id }), cx),
@@ -382,23 +440,28 @@ export default class Automations extends View {
               : this.iconBtn(`auto-run-${auto.id}`, ICON("play"), "Run now", false, null, (_e, cx) =>
                   this.doAsync("run-now", () => sendRunnerCommand({ type: "run-now", automationId: auto.id }), cx),
                 ),
-          )
+          ))
+          .child(this.iconBtn(`auto-edit-icon-${auto.id}`, CHROME_ICON("square-pen"), "Edit automation", false, null, () =>
+            openAutomationForm(auto.file, auto.name),
+          ))
           .child(
-            // Compact accessible toggle switch
-            h_flex()
-              .id(`auto-toggle-${auto.id}`)
+            Button.new(`auto-toggle-${auto.id}`)
               .w(26)
               .h(14)
               .px(2)
               .rounded_full()
               .flex_none()
+              .flex()
               .items_center()
               .cursor_pointer()
               .bg(auto.enabled ? t.accent : t.raised)
               .border_1()
               .border_color(auto.enabled ? t.accent : t.input)
               .justify_start()
+              .selected(auto.enabled)
               .when(auto.enabled, (el) => el.justify_end())
+              .focus((s) => s.border_color(t.foreground))
+              .accessibility_label(`${auto.enabled ? "Disable" : "Enable"} ${auto.name}`)
               .tooltip(auto.enabled ? "Disable automation" : "Enable automation")
               .on_click((_e, cx) => {
                 cx.stop_propagation();
@@ -407,11 +470,12 @@ export default class Automations extends View {
               .child(div().size(9).rounded_full().bg(auto.enabled ? t.accent_foreground : t.muted)),
           ),
       )
-      .when(isExpanded, (el) => el.child(this.renderAutomationDetails(auto, t, liveSet, cx)));
+      .when(isExpanded, (el) => el.child(this.renderAutomationDetails(auto, t, liveSet, alive, cx)));
   }
 
-  renderAutomationDetails(auto, t, liveSet, cx) {
+  renderAutomationDetails(auto, t, liveSet, alive, cx) {
     const runs = (auto.recentRuns ?? []).slice(0, 5);
+    const agentName = auto.action?.cfg?.agent?.name;
     const botName = auto.action?.cfg?.bot;
     const wt = auto.target?.worktree;
     const guards = [
@@ -446,11 +510,11 @@ export default class Automations extends View {
               .text_color(t.foreground)
               .cursor_pointer()
               .hover((s) => s.bg(t.hover))
-              .on_click(() => openFileInPane(auto.file, `${auto.id}.md`))
+              .on_click(() => openAutomationForm(auto.file, auto.name))
               .child(svg(CHROME_ICON("square-pen")).size(11))
-              .child("Edit file"),
+              .child("Edit rule"),
           )
-          .child(
+          .when(alive, (el) => el.child(
             h_flex()
               .id(`auto-run2-${auto.id}`)
               .h(22)
@@ -467,13 +531,14 @@ export default class Automations extends View {
               )
               .child(svg(ICON("play")).size(10))
               .child("Run now"),
-          ),
+          )),
       )
       .child(
         v_flex()
           .gap(2)
           .text_size(10.5)
           .text_color(t.dim)
+          .when(Boolean(agentName), (s) => s.child(`Agent: ${agentName}`))
           .when(Boolean(botName), (s) => s.child(`Bot: ${botName}${auto.action?.cfg?.session ? ` (${auto.action.cfg.session})` : ""}`))
           .when(Boolean(auto.target?.folder), (s) => s.child(`Target: ${auto.target.folder}${wt === "per-run" ? " · worktree" : ""}`))
           .when(Boolean(guards), (s) => s.child(`Guards: ${guards}`)),
@@ -593,15 +658,14 @@ export default class Automations extends View {
         ),
       )
       .child(
-        this.iconBtn("auto-rail-new", CHROME_ICON("plus"), "New automation", false, null, (_e, cx) =>
-          this.doAsync("new", () => createStarterAutomation(), cx),
-        ),
+        this.iconBtn("auto-rail-new", CHROME_ICON("plus"), "New automation", false, null, () => openAutomationForm()),
       );
   }
 
   render(cx) {
     if (this.mode === "tabs") return this.tabs.render(cx);
     if (this.mode === "editor") return this.editor.render(cx);
+    if (this.mode === "form" || this.mode === "botForm") return this.form.render();
 
     const t = theme();
     const collapsed = isNarrow();
@@ -609,7 +673,13 @@ export default class Automations extends View {
     const alive = isRunnerAlive(this.state);
     const paused = Boolean(this.state?.paused);
     const laInstalled = Boolean(this.state?.launchAgent?.installed);
-    const automations = this.state?.automations ?? [];
+    const runnerRules = this.state?.automations ?? [];
+    const byId = new Map(runnerRules.map((rule) => [rule.id, rule]));
+    const automations = (this.rules ?? runnerRules).map((rule) => ({
+      ...byId.get(rule.id),
+      ...rule,
+      ...(!alive ? { runningRun: null, nextFireAt: null } : {}),
+    }));
     const runningCount = (this.state?.running ?? []).length;
     const unreadCount = (this.state?.inbox ?? []).filter((i) => !i.archived && !i.read).length;
 
@@ -682,9 +752,7 @@ export default class Automations extends View {
             ),
           )
           .child(
-            this.iconBtn("auto-new", CHROME_ICON("plus"), "New automation file", false, null, (_e, cx) =>
-              this.doAsync("new", () => createStarterAutomation(), cx),
-            ),
+            this.iconBtn("auto-new", CHROME_ICON("plus"), "New automation", false, null, () => openAutomationForm()),
           ),
       )
       .when(!this.loading && !alive, (el) =>
@@ -761,10 +829,10 @@ export default class Automations extends View {
           .gap(2)
           .overflow_y_scrollbar()
           .mode("always")
-          .when(this.loading, (el) =>
+          .when(this.loading || this.loadingRules, (el) =>
             el.child(div().px(10).py(8).text_size(11.5).text_color(t.dim).child("Loading automations…")),
           )
-          .when(!this.loading, (el) =>
+          .when(!this.loading && !this.loadingRules, (el) =>
             el
               .child(this.renderInbox(t, liveSet, cx))
               .child(
@@ -782,7 +850,10 @@ export default class Automations extends View {
                     s.child(div().text_color(t.working).child(`· ${runningCount} running`)),
                   ),
               )
-              .when(automations.length === 0, (s) =>
+              .when(Boolean(this.rulesError), (s) =>
+                s.child(div().px(8).py(4).text_size(11).text_color(t.blocked).child(this.rulesError)),
+              )
+              .when(automations.length === 0 && !this.rulesError, (s) =>
                 s.child(
                   v_flex()
                     .mx(4)
@@ -798,11 +869,10 @@ export default class Automations extends View {
                       div()
                         .text_size(11)
                         .text_color(t.dim)
-                        .child("Automations live as Markdown files in ~/.config/herdr-app/automations/."),
+                        .child("Set up a bot to run on a schedule, when an agent finishes, or on demand."),
                     )
                     .child(
-                      div()
-                        .id("auto-empty-create")
+                      Button.new("auto-empty-create")
                         .self_start()
                         .px(8)
                         .h(24)
@@ -814,13 +884,15 @@ export default class Automations extends View {
                         .text_size(11.5)
                         .font_medium()
                         .cursor_pointer()
-                        .on_click((_e, cx) => this.doAsync("new", () => createStarterAutomation(), cx))
-                        .child("Create starter"),
+                        .focus((st) => st.border_1().border_color(t.foreground))
+                        .accessibility_label("New automation")
+                        .on_click(() => openAutomationForm())
+                        .child("New automation"),
                     ),
                 ),
               )
               .when(automations.length > 0, (s) =>
-                s.children(automations.map((auto) => this.renderAutomationRow(auto, t, liveSet, cx))),
+                s.children(automations.map((auto) => this.renderAutomationRow(auto, t, liveSet, alive, cx))),
               ),
           ),
       );

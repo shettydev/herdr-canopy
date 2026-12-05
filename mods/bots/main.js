@@ -1,10 +1,9 @@
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { Button, v_flex, h_flex } from "gpui-base";
 import {
   agents,
   appHome,
   checking,
-  exec,
   focused,
   hc,
   home,
@@ -23,6 +22,7 @@ import * as fs from "fs/promises";
 
 const CHROME_ICON = (n) => `mods/workspace-chrome/${n}.svg`;
 const AUTO_ICON = (n) => `mods/automations/icons/${n}.svg`;
+const SPIN_MS = 900; // one full turn of the refresh icon
 const MARK = ["#22a99a", "#e3814f", "#5b8def", "#8b7cf6", "#3fae6a", "#d9649a"];
 
 function findNode(node, id) {
@@ -63,6 +63,11 @@ function openEditorPane(file, title) {
   const props = { editFile: file, title };
   if (f?.pane) run("pane.split", { direction: "right", pane: f.pane, mod: "automations", props });
   else run("tab.new", { name: title, mod: "automations", props });
+}
+
+function openBotForm(id) {
+  const title = id ? `Edit ${id}` : "New bot";
+  run("tab.new", { name: title, mod: "automations", props: { botForm: true, botId: id, title } });
 }
 
 function activeFolder() {
@@ -116,11 +121,28 @@ export default class Bots extends View {
     });
   }
 
-  refresh(cx) {
+  // Runs on a timer and from the refresh button. A manual refresh holds the spinner for one
+  // full turn even when the reload is instant, then confirms with a brief check mark.
+  refresh(cx, manual = false) {
+    if (this.refreshing) return;
+    this.refreshing = true;
+    this.spinning = manual;
+    this.refreshed = false;
+    if (manual) cx.notify();
     cx.spawn(async (cx) => {
+      const started = Date.now();
       await this.loadBots();
+      if (manual) await cx.sleep(Math.max(0, SPIN_MS - (Date.now() - started)));
       this.loading = false;
+      this.refreshing = false;
+      this.spinning = false;
+      this.refreshed = manual;
       cx.notify();
+      if (manual) {
+        await cx.sleep(1400);
+        this.refreshed = false;
+        cx.notify();
+      }
     });
   }
 
@@ -263,48 +285,6 @@ export default class Bots extends View {
     });
   }
 
-  createStarterBot(cx) {
-    cx.spawn(async (cx) => {
-      try {
-        await exec("mkdir", ["-p", templatesDir()]);
-        let idx = 1;
-        let id = "helper";
-        while ((await readTextFile(`${templatesDir()}/${id}.md`)) !== null) {
-          idx++;
-          id = `helper-${idx}`;
-        }
-        const personaPath = `${templatesDir()}/${id}.md`;
-        const memDir = `${botsDir()}/${id}`;
-        const memPath = `${memDir}/memory.md`;
-        const personaText = `---
-name: ${id}
-description: Standing coding assistant persona
-command: jcode
----
-You are ${id}, a standing assistant persona in Herdr.
-Read your memory file (${memPath}) for context and keep responses concise and actionable.
-`;
-        const memText = `# ${id} Memory\n\nLasting notes learned across runs.\n`;
-        await exec("bun", [
-          "-e",
-          `const fs = require("node:fs"); fs.mkdirSync(process.argv[3], { recursive: true }); fs.writeFileSync(process.argv[1], process.argv[2]); fs.writeFileSync(process.argv[4], process.argv[5]);`,
-          personaPath,
-          personaText,
-          memDir,
-          memPath,
-          memText,
-        ]);
-        await this.loadBots();
-        openEditorPane(personaPath, `${id}.md`);
-        notify({ title: "Created starter bot", body: id, level: "success", timeout: 2500 });
-      } catch (e) {
-        notify({ title: "Couldn't create bot", body: String(e?.message ?? e), level: "error", timeout: 4000 });
-      } finally {
-        cx.notify();
-      }
-    });
-  }
-
   statusIndicator(t, live) {
     if (!live) return div().size(7).rounded_full().flex_none().border(1.5).border_color(t.dim);
     if (live.status === "working") {
@@ -377,6 +357,22 @@ Read your memory file (${memPath}) for context and keep responses concise and ac
                   .text_color(t.muted)
                   .child(bot.command || "jcode"),
               ),
+          )
+          .child(
+            div()
+              .id(`bot-edit-${bot.id}`)
+              .size(22)
+              .flex_none()
+              .rounded(5)
+              .flex()
+              .items_center()
+              .justify_center()
+              .text_color(t.muted)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip(`Edit ${bot.name}`)
+              .on_click(() => openBotForm(bot.id))
+              .child(svg(CHROME_ICON("square-pen")).size(12.5)),
           )
           .child(
             div()
@@ -491,6 +487,23 @@ Read your memory file (${memPath}) for context and keep responses concise and ac
       );
   }
 
+  refreshButton(t) {
+    const done = t.done ?? t.ansi2;
+    const label = this.spinning && !this.refreshed ? "Refreshing bots…" : this.refreshed ? "Bots updated" : "Refresh bots";
+    return Button.new("bot-refresh").size(22).flex_none().flex().items_center().justify_center().rounded(5)
+      .text_color(this.spinning ? t.accent : this.refreshed ? done : t.dim)
+      .when(this.spinning, (el) => el.bg(t.accent + "24"))
+      .when(!this.spinning && this.refreshed, (el) => el.bg(done + "24"))
+      .disabled(Boolean(this.spinning))
+      .when(!this.spinning, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .focus((s) => s.bg(t.selected).text_color(t.foreground))
+      .accessibility_label(label).tooltip(label)
+      .on_click((_e, cx) => this.refresh(cx, true))
+      .child(this.refreshed && !this.spinning
+        ? svg("mods/bots/check.svg").size(13).flex_none()
+        : svg(AUTO_ICON("refresh")).size(13).flex_none().when(Boolean(this.spinning), (el) => el.spin(SPIN_MS)));
+  }
+
   render(cx) {
     const t = theme();
     const collapsed = isNarrow();
@@ -558,7 +571,7 @@ Read your memory file (${memPath}) for context and keep responses concise and ac
               .child(div().text_size(11.5).font_medium().text_color(t.dim).child("Bots"))
               .when(this.bots.length > 0, (el) => el.child(div().text_size(11).text_color(t.dim).child(String(this.bots.length)))),
           )
-          .child(
+          .child(h_flex().gap(2).items_center().child(this.refreshButton(t)).child(
             div()
               .id("bot-new")
               .size(22)
@@ -569,10 +582,10 @@ Read your memory file (${memPath}) for context and keep responses concise and ac
               .text_color(t.dim)
               .cursor_pointer()
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .tooltip("Create new bot persona")
-              .on_click((_e, cx) => this.createStarterBot(cx))
+              .tooltip("New bot")
+              .on_click(() => openBotForm())
               .child(svg(CHROME_ICON("plus")).size(13)),
-          ),
+          )),
       )
       .child(
         v_flex()
@@ -601,7 +614,7 @@ Read your memory file (${memPath}) for context and keep responses concise and ac
                   div()
                     .text_size(11)
                     .text_color(t.dim)
-                    .child("Bots are hc templates in ~/.config/herdr-core/templates/ with a memory folder."),
+                    .child("A bot is a standing persona: an agent with instructions and a memory file you can start any time or run from an automation."),
                 )
                 .child(
                   div()
@@ -617,8 +630,8 @@ Read your memory file (${memPath}) for context and keep responses concise and ac
                     .text_size(11.5)
                     .font_medium()
                     .cursor_pointer()
-                    .on_click((_e, cx) => this.createStarterBot(cx))
-                    .child("Create starter bot"),
+                    .on_click(() => openBotForm())
+                    .child("New bot"),
                 ),
             ),
           )

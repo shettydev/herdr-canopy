@@ -15,8 +15,16 @@ const PORTS_MS = 15_000;
 
 export default class MyStatus extends View {
   // The palette key as actually bound, not a hardcoded one; without a
-  // binding the hint stays useful ("commands") instead of lying.
+  // binding the hint stays useful ("commands") instead of lying. keys() copies every binding
+  // into the script (about 1.4 ms, measured), so the text is kept for 30s instead of being
+  // worked out on each of the bar's renders.
   hint(t) {
+    if (this.hintText && Date.now() - this.hintAt < 30000) return this.hintText;
+    this.hintAt = Date.now();
+    return (this.hintText = this.paletteHint());
+  }
+
+  paletteHint() {
     const mac = window()?.platform === "macos";
     const mod = { cmd: mac ? "⌘" : "Ctrl+", ctrl: mac ? "⌃" : "Ctrl+", shift: mac ? "⇧" : "Shift+", alt: mac ? "⌥" : "Alt+", option: mac ? "⌥" : "Alt+" };
     const b = keys().find((k) => k.section === "global" && k.action === "app.palette");
@@ -67,6 +75,7 @@ export default class MyStatus extends View {
     const needs = list.filter(a => a.status === "blocked").length;
     const label = (icon, text) => h_flex().gap(6).items_center().child(svg(`mods/workspace-chrome/${icon}.svg`).size(13)).child(text);
     const chip = usageChip(t, this.usage);
+    const refresh = chip ? usageRefresh(t, this.usage) : null;
     return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)
       .child(label(space?.machine ? "server" : "monitor", space?.machine ?? "This computer"))
       .when(Boolean(space?.branch), el => el.child(label("branch", space.branch)))
@@ -78,7 +87,7 @@ export default class MyStatus extends View {
         .tooltip("Workspace board (⌘⇧B)").on_click(() => run("mod.open", { name: "board" }))
         .child(svg("mods/board/icons/board.svg").size(13)).child("Board"))
       .when(Boolean(chip), (el) => el.child(h_flex().gap(2).items_center().child(chip)
-        .when(Boolean(usageRefresh(t, this.usage)), (el) => el.child(usageRefresh(t, this.usage)))))
+        .when(Boolean(refresh), (el) => el.child(refresh))))
       .child(div().id("palette").text_color(t.dim).on_click(() => run("app.palette")).child(this.hint(t)));
   }
 }

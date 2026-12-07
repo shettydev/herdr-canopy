@@ -6,7 +6,6 @@ import {
   parseJcodeClient,
   reviewSessionNames,
   applyDeadPid,
-  namesSignature,
 } from "../mods/jcode-agents/session-owner.js";
 
 const opencode = { key: "opencode", name: "OpenCode", agent: true };
@@ -269,31 +268,5 @@ describe("applyDeadPid", () => {
 
   it("exports the expected NAME_OWNER_KEY", () => {
     assert.equal(NAME_OWNER_KEY, "agents.name-owner.v1");
-  });
-});
-
-describe("namesSignature", () => {
-  const jcode = { key: "jcode", name: "jcode", agent: true };
-  const agent = (over = {}) => ({ address: "t1", pane: "p1", pane_name: "fix login", app: "jcode", program: jcode, title: "🌐 jcode/summit Camel · work ~7m52s", ...over });
-  const term = (over = {}) => ({ address: "t1", state: "live", status: "working", foreground: { pid: 41, name: "jcode", argv: ["jcode"] }, labels: {}, ...over });
-
-  it("is empty when no alias, owner or pane name could need review", () => {
-    assert.equal(namesSignature({ agents: [agent({ pane_name: null })], terminals: [term()] }), "");
-  });
-
-  it("ignores a title that only ticks (a working agent's timer)", () => {
-    const a = namesSignature({ agents: [agent()], terminals: [term()] });
-    const b = namesSignature({ agents: [agent({ title: "🌐 jcode/summit Camel · work ~7m53s" })], terminals: [term()] });
-    assert.equal(a, b);
-  });
-
-  it("changes when what a review reads changes", () => {
-    const base = namesSignature({ agents: [agent()], terminals: [term()] });
-    assert.notEqual(namesSignature({ agents: [agent({ pane_name: "other" })], terminals: [term()] }), base);
-    assert.notEqual(namesSignature({ agents: [agent()], terminals: [term({ foreground: { pid: 42, name: "zsh", argv: ["zsh"] } })] }), base);
-    assert.notEqual(namesSignature({ agents: [agent()], terminals: [term({ labels: { "jcode.client": "c2" } })] }), base);
-    assert.notEqual(namesSignature({ agents: [agent()], terminals: [term()], nameOwners: { t1: { pid: 41 } } }), base);
-    const board = { cards: { "agent:t1": { alias: "Login" } } };
-    assert.notEqual(namesSignature({ agents: [agent()], terminals: [term()], board }), base);
   });
 });

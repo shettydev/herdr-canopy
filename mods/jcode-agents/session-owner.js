@@ -223,25 +223,6 @@ export function reviewSessionNames({ agents = [], terminals = [], panes = [], bo
 }
 
 /**
- * Everything `reviewSessionNames` reacts to, as one string: equal strings mean a review would
- * change nothing, so the sidebar skips it. A title counts only as titled/untitled (a working
- * agent's title can tick every second). "" when there is nothing to review at all.
- */
-export function namesSignature({ agents = [], terminals = [], board = null, nameOwners = null }) {
-  const cards = board?.cards && typeof board.cards === "object"
-    ? Object.entries(board.cards).filter(([id, card]) => id.startsWith(AGENT_PREFIX) && card?.alias)
-    : [];
-  const owners = nameOwners && typeof nameOwners === "object" ? nameOwners : {};
-  if (!cards.length && !Object.keys(owners).length && !agents.some((a) => a.pane_name)) return "";
-  return JSON.stringify([
-    agents.map((a) => [a.address, a.pane ?? null, a.pane_name ?? null, a.app ?? null, a.program?.key ?? null, Boolean(agentTitle(a)), isExplicitUntitled(a)]),
-    terminals.map((t) => [t.address, t.state, t.status ?? null, t.foreground?.pid ?? null, t.foreground?.name ?? null, t.foreground?.argv?.[0] ?? null, clientLabelOf(t)]),
-    cards,
-    owners,
-  ]);
-}
-
-/**
  * Applies the confirmed death of `suspect.pid`, clearing only entries that still
  * belong to that dead PID (never clobbering a concurrent rename).
  */

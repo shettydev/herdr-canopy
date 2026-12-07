@@ -4,7 +4,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, exec, appHome, checking } from "herdr";
 import { isJcodeAgent, resolveAgentDisplay, boardAlias, parseJcodeClient } from "./label.js";
-import { NAME_OWNER_KEY, reviewSessionNames, applyDeadPid, namesSignature } from "./session-owner.js";
+import { NAME_OWNER_KEY, reviewSessionNames, applyDeadPid } from "./session-owner.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -74,28 +74,15 @@ export default class Agents extends View {
     this.jcode = {};
     this.jcodeSig = "";
     this.namesChecked = new Map();
-    // Name review runs when render saw its inputs change (namesSignature), while a suspect
-    // pid waits to be confirmed dead, and every 30s as a backstop. It used to run every
-    // second, reading every agent, terminal and pane on the UI thread each time.
-    this.namesSig = null;
-    this.namesDirty = true;
-    this.reviewedAt = 0;
-    this.suspects = false;
+    // Name review reads every agent, terminal and pane (~0.7 ms of host calls, measured) on
+    // the UI thread. It ran every second; every 2s is soon enough to retire a stale name.
+    // Measuring it against a signature in render instead cost ~0.2 ms on every render.
     if (checking()) return;
     // Sessions and servers follow render's signature at once; this only catches a renamed
     // session. Each check starts Python (~125 ms), so not every 5s.
     cx.timer.every(15000, (cx) => this.refreshJcode(cx));
-    cx.timer.every(1000, () => this.maybeReconcileNames());
+    cx.timer.every(2000, () => this.reconcileNames());
     this.refreshJcode(cx);
-    this.maybeReconcileNames();
-  }
-
-  maybeReconcileNames() {
-    const now = Date.now();
-    const due = this.namesDirty || (this.suspects && now - this.reviewedAt >= 5000) || now - this.reviewedAt >= 30000;
-    if (!due) return;
-    this.namesDirty = false;
-    this.reviewedAt = now;
     this.reconcileNames();
   }
 
@@ -131,12 +118,11 @@ export default class Agents extends View {
     const board = shared("board") ?? null;
     const owners = shared(NAME_OWNER_KEY) ?? null;
     const hasBoardAliases = Boolean(board?.cards && Object.entries(board.cards).some(([k, c]) => k.startsWith("agent:") && c?.alias));
-    if (!owners && !hasBoardAliases && !list.some((a) => a.pane_name)) { this.suspects = false; return; }
+    if (!owners && !hasBoardAliases && !list.some((a) => a.pane_name)) return;
 
     const allTerms = terminals();
     const allPanes = panes();
     const res = reviewSessionNames({ agents: list, terminals: allTerms, panes: allPanes, board, nameOwners: owners });
-    this.suspects = res.suspects.length > 0;
     if (res.board !== board) setShared("board", res.board);
     if (res.nameOwners !== owners) setShared(NAME_OWNER_KEY, res.nameOwners);
     for (const p of res.clearPanes) run("pane.rename", { pane: p.pane, name: "" });
@@ -303,10 +289,6 @@ export default class Agents extends View {
     let list = agents();
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
-    if (!checking()) {
-      const sig = namesSignature({ agents: list, terminals: all, board: shared("board"), nameOwners: shared(NAME_OWNER_KEY) });
-      if (sig !== this.namesSig) { this.namesSig = sig; this.namesDirty = true; }
-    }
     const termByAddr = new Map(all.map((t) => [t.address, t]));
     this.migratePins(all);
     const shown = focused()?.agent;
@@ -382,13 +364,22 @@ export default class Agents extends View {
     const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
     // A name given on the Workspace Board wins over both.
     const board = shared("board");
-    const prs = shared("board.prs")?.prs ?? null;
+    const prsState = shared("board.prs");
+    const prs = prsState?.prs ?? null;
+    // resolveAgentDisplay runs a dozen Unicode regexes per agent; an agent whose inputs are the
+    // same as last render (most of them, on another agent's title tick) reuses its result.
+    const cache = (this.displayCache ??= new Map());
+    for (const k of cache.keys()) if (!termByAddr.has(k)) cache.delete(k);
     const displays = new Map(list.map(a => {
       const tab = tabs.get(a.tab);
       const many = tabCounts.get(a.tab) > 1;
       const term = termByAddr.get(a.address);
       const client = term?.labels?.["jcode.client"] ?? null;
-      const d = resolveAgentDisplay({ agent: a, tab, many, jcode: this.jcode?.[a.address], client, prs });
+      const jc = this.jcode?.[a.address];
+      const key = JSON.stringify([a.title, a.terminal, a.app, a.program?.key, a.program?.name, a.program?.agent, tab?.name, tab?.named, many, jc, client, prsState?.at]);
+      let hit = cache.get(a.address);
+      if (hit?.key !== key) cache.set(a.address, (hit = { key, d: resolveAgentDisplay({ agent: a, tab, many, jcode: jc, client, prs }) }));
+      const d = hit.d;
       const alias = boardAlias(board, a, many, term);
       return [a.address, alias ? { ...d, label: alias } : d];
     }));

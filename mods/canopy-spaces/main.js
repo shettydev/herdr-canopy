@@ -6,7 +6,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, nextCommand, props as viewProps } from "herdr";
-import { avatar, keepIcons, LookPanel, STYLES } from "./look.js";
+import { avatar, keepIcons, keepStyles, LookPanel, setStyleForAll, STYLES } from "./look.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -86,7 +86,7 @@ export default class Spaces extends View {
       for (;;) {
         const c = await nextCommand();
         const st = STYLES.find((s) => c === `style-${s.id}`);
-        if (st) setShared("space.avatar", st.id);
+        if (st) setStyleForAll(st.id);
         cx.notify();
       }
     });
@@ -558,7 +558,7 @@ export default class Spaces extends View {
       .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => {
         cx.stop_propagation();
-        openOverlay({ mod: "canopy-spaces", kind: "popup", at: "pointer", width: 248, height: 404, props: { look: w.id } });
+        openOverlay({ mod: "canopy-spaces", kind: "popup", at: "pointer", width: 248, height: 410, props: { look: w.id } });
       })
       .child(avatar(w, t, { active: on }));
   }
@@ -580,6 +580,7 @@ export default class Spaces extends View {
     }
     if (changed) setShared("space.colors", kept);
     keepIcons(sp);
+    keepStyles(sp);
     const list = this.grouped(t, collapsed);
     // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
     const active = sp.find(p => p.active)?.id;

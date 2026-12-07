@@ -41,8 +41,8 @@ const KEY = "board";
 const MAX_STATUSES = 12;
 const ic = (n) => `mods/board/icons/${n}.svg`;
 // Space marks, drawn exactly as the Spaces sidebar draws them (mods/canopy-spaces/look.js is the
-// source): shared "space.icons" (icon name), "space.colors" (palette token or #hex) and
-// "space.avatar" (one style for every space).
+// source): shared "space.icons" (icon name), "space.colors" (palette token or #hex),
+// "space.avatar" (global default style) and "space.avatars" (per-space style overrides).
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 const MARK_STYLES = ["icon-color", "icon", "color", "letter"];
 const spaceIcon = (n) => `mods/canopy-spaces/icons/${n}.svg`;
@@ -98,7 +98,10 @@ function spaceMark(space, t, size) {
   const fill = token.startsWith("#") ? token : MARK[token] ?? t[token] ?? MARK.ansi6;
   const stored = (shared("space.icons") ?? {})[space.id];
   const icon = typeof stored === "string" && /^[a-z0-9-]+$/.test(stored) ? stored : space.name === "~" ? "house" : "folder";
-  const look = MARK_STYLES.includes(shared("space.avatar")) ? shared("space.avatar") : "icon-color";
+  const avatars = shared("space.avatars");
+  const perSpace = avatars && typeof avatars === "object" && !Array.isArray(avatars) ? avatars[space.id] : null;
+  const globalLook = shared("space.avatar");
+  const look = MARK_STYLES.includes(perSpace) ? perSpace : MARK_STYLES.includes(globalLook) ? globalLook : "icon-color";
   const l = lightness(fill);
   const edged = (el) => (l > 0.7 || l < 0.08 ? el.border_1().border_color(t.border) : el);
   const ink = l > 0.7 ? "#1f2328" : "#ffffff";

@@ -1,23 +1,29 @@
 // How a space is marked in the list: an icon, a color, both, or its first letter.
-// Per space: shared "space.icons" (icon name) and "space.colors" (a palette token
-// or #hex, the same key the picker and board read). For every space at once:
+// Per space: shared "space.icons" (icon name), "space.colors" (a palette token
+// or #hex, the same key the picker and board read), and "space.avatars" (optional
+// per-space style overrides). Global default for spaces without an override:
 // shared "space.avatar" (one of STYLES).
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, shared, setShared, theme, props, closeOverlay } from "herdr";
+import { STYLES, DEFAULT_STYLE, resolveStyle, commonStyle, applyStyle, pruneStyles } from "./style.js";
 
-export const STYLES = [
-  { id: "icon-color", label: "Icon + color" },
-  { id: "icon", label: "Icon" },
-  { id: "color", label: "Color" },
-  { id: "letter", label: "Letter" },
-];
-export const DEFAULT_STYLE = "icon-color";
-export const style = () => {
-  const s = shared("space.avatar");
-  return STYLES.some((x) => x.id === s) ? s : DEFAULT_STYLE;
-};
+export { STYLES, DEFAULT_STYLE };
+export const style = (id = null) => resolveStyle(id, shared("space.avatar"), shared("space.avatars"));
+
+export function keepStyles(sp) {
+  const stored = shared("space.avatars");
+  if (!stored) return;
+  const { kept, changed } = pruneStyles(stored, sp.map((s) => s.id));
+  if (changed) setShared("space.avatars", kept);
+}
+
+export function setStyleForAll(styleId) {
+  const next = applyStyle("all", null, styleId, shared("space.avatar"), shared("space.avatars"));
+  setShared("space.avatar", next.globalStyle);
+  setShared("space.avatars", next.perSpaceStyles);
+}
 
 // The six the shipped mods already store, then six more as hex so any mod that
 // reads space.colors can still draw them.
@@ -83,7 +89,7 @@ export const iconOf = (id, name) => {
 export const colorOf = (id) => (shared("space.colors") ?? {})[id] ?? "ansi6";
 
 // The 18px mark at the start of a space's row.
-export function avatar(space, t, { active = false, as = style(), size = 18 } = {}) {
+export function avatar(space, t, { active = false, as = style(space.id), size = 18 } = {}) {
   const fill = fillOf(colorOf(space.id), t);
   const icon = iconOf(space.id, space.name);
   const slot = () => h_flex().size(size).flex_none().items_center().justify_center();
@@ -102,17 +108,26 @@ export function avatar(space, t, { active = false, as = style(), size = 18 } = {
   return tile.child(svg(iconPath(icon)).size(Math.round(size * 0.62)).text_color(inkOn(fill)));
 }
 
-// The popover that opens from a space's mark: how every space is marked, then
-// this space's color and icon. Changes apply as they're picked.
+// The popover that opens from a space's mark: style (for this space or all spaces),
+// then this space's color and icon. Changes apply as they're picked.
 export class LookPanel {
   init(cx) {
     this.focus = cx.focus_handle();
     this.focus.focus();
+    this.scope = "this";
   }
 
   get space() {
     const id = props()?.look;
     return spaces().find((s) => s.id === id);
+  }
+
+  setStyle(styleId) {
+    const s = this.space;
+    if (!s) return;
+    const next = applyStyle(this.scope, s.id, styleId, shared("space.avatar"), shared("space.avatars"));
+    if (this.scope === "all") setShared("space.avatar", next.globalStyle);
+    setShared("space.avatars", next.perSpaceStyles);
   }
 
   setIcon(name) {
@@ -140,13 +155,16 @@ export class LookPanel {
     const t = theme();
     const s = this.space;
     if (!s) return div();
-    const as = style();
+    const as = style(s.id);
+    const selectedStyle = this.scope === "all"
+      ? commonStyle(spaces().map((x) => x.id), shared("space.avatar"), shared("space.avatars"))
+      : as;
     const color = colorOf(s.id);
     const icon = iconOf(s.id, s.name);
     const showsColor = true;
     const showsIcon = as === "icon" || as === "icon-color";
 
-    const section = (title, hint, body) =>
+    const section = (title, right, body) =>
       v_flex()
         .gap(6)
         .child(
@@ -155,9 +173,44 @@ export class LookPanel {
             .items_center()
             .text_size(11)
             .child(div().text_color(t.muted).child(title))
-            .when(Boolean(hint), (el) => el.child(div().text_color(t.dim).child(hint))),
+            .when(Boolean(right), (el) => el.child(typeof right === "string" ? div().text_color(t.dim).child(right) : right)),
         )
         .child(body);
+
+    const scopeToggle = h_flex()
+      .h(20)
+      .p(2)
+      .gap(2)
+      .rounded(5)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .children(
+        [
+          { id: "this", label: "This space", a11y: `Apply style to ${s.name} only` },
+          { id: "all", label: "All spaces", a11y: "Apply style to all spaces" },
+        ].map((opt) => {
+          const on = this.scope === opt.id;
+          return div()
+            .id(`look-scope-${opt.id}`)
+            .px(6)
+            .h_full()
+            .rounded(3)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(10.5)
+            .cursor_pointer()
+            .when(on, (el) => el.bg(t.raised).text_color(t.foreground).font_medium())
+            .when(!on, (el) => el.text_color(t.muted).hover((x) => x.bg(t.hover).text_color(t.foreground)))
+            .accessibility_label(opt.a11y)
+            .on_click((_e, cx) => {
+              this.scope = opt.id;
+              cx.notify();
+            })
+            .child(opt.label);
+        }),
+      );
 
     const styles = h_flex()
       .h(24)
@@ -169,7 +222,7 @@ export class LookPanel {
       .border_color(t.border)
       .children(
         STYLES.map((st) => {
-          const on = st.id === as;
+          const on = st.id === selectedStyle;
           return div()
             .id(`look-style-${st.id}`)
             // Grow from the label's width so "Icon + color" never truncates.
@@ -184,9 +237,9 @@ export class LookPanel {
             .cursor_pointer()
             .when(on, (el) => el.bg(t.raised).text_color(t.foreground).font_medium())
             .when(!on, (el) => el.text_color(t.muted).hover((x) => x.bg(t.hover).text_color(t.foreground)))
-            .accessibility_label(`Show spaces as ${st.label}`)
+            .accessibility_label(this.scope === "all" ? `Show every space as ${st.label}` : `Show ${s.name} as ${st.label}`)
             .on_click((_e, cx) => {
-              setShared("space.avatar", st.id);
+              this.setStyle(st.id);
               cx.notify();
             })
             .child(div().truncate().child(st.label));
@@ -266,7 +319,7 @@ export class LookPanel {
           .child(avatar(s, t, { active: true, as, size: 26 }))
           .child(v_flex().min_w(0).child(div().truncate().text_color(t.foreground).font_medium().child(s.name))),
       )
-      .child(section("Show every space as", null, styles))
+      .child(section("Style", scopeToggle, styles))
       .child(
         section(
           "Color",

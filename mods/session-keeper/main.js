@@ -170,13 +170,14 @@ export default class SessionKeeper extends View {
 
       // Per-terminal facts, in parallel. Herdr's live terminal list already carries the pid and
       // foreground process; `hc get` (a process started per pane, every tick) is only the
-      // fallback for a terminal the list doesn't describe.
+      // fallback for a terminal the list doesn't describe. A terminal without `foreground` has
+      // none in `hc get` either (the core can't see one), so that alone isn't a reason to ask.
       const info = {};
       const known = new Map(terminals().map((t) => [t.address, t]));
       await Promise.all(paneList.map(async (p) => {
         try {
           let t = known.get(p.terminal);
-          if (!t || typeof t.pid !== "number" || !("foreground" in t)) t = JSON.parse((await hc(["get", p.terminal])).stdout);
+          if (!t || typeof t.pid !== "number") t = JSON.parse((await hc(["get", p.terminal])).stdout);
           if (t.state !== "live") return;
           const fg = t.foreground || {};
           info[p.terminal] = {

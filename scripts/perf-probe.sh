@@ -85,7 +85,9 @@ print(f"footprint           {f0} -> {f1}")
 seen = {}
 for line in open(f"{out}/children.txt"):
     pid, *name = line.split()
-    seen[pid] = " ".join(name) or "?"
+    name = " ".join(name).strip("()") or "?"
+    # keep the name from while it ran: once it exits and waits to be reaped it shows as defunct
+    if pid not in seen or seen[pid] == "<defunct>": seen[pid] = name
 names = collections.Counter(n.rsplit("/", 1)[-1] for n in seen.values())
 if p1 > p0 and not os.path.getsize(f"{out}/children.txt"):
     print(f"machine processes   {p1 - p0} started system-wide ({(p1 - p0) * 60 / secs:.0f}/min)")

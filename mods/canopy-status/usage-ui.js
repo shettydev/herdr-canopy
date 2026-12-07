@@ -29,6 +29,11 @@ const popup = { id: null, closedAt: 0, checker: null };
 
 export const usageState = () => shared(STATE) ?? {};
 export const chosenKey = () => shared(CHOSEN) ?? null;
+// Whether opening the popover re-checks agents whose numbers are older than FRESH_MS (on unless
+// switched off in the popover's header). Each check runs that agent's CLI (Claude's: ~3 s, ~265 MB).
+const ON_OPEN = "plan.usage.checkOnOpen";
+export const checksOnOpen = () => shared(ON_OPEN) !== false;
+const toggleChecksOnOpen = () => setShared(ON_OPEN, !checksOnOpen());
 
 /**
  * Checks each agent's plan usage with its own CLI, one run per agent at a time.
@@ -209,8 +214,8 @@ export class UsagePopover {
     this.focus = cx.focus_handle();
     this.scroll = ScrollHandle.new();
     popup.id = props().overlay;
-    // Fresh numbers for whatever wasn't checked a moment ago.
-    this.checker.checkStale(cx);
+    // Fresh numbers for whatever wasn't checked a while ago, unless that's switched off.
+    if (checksOnOpen()) this.checker.checkStale(cx);
     cx.timer.after(30, () => this.focus.focus());
   }
 
@@ -233,6 +238,7 @@ export class UsagePopover {
     else if (k === "up" || k === "k" || k === "shift-tab") this.sel = keys[at < 0 ? keys.length - 1 : Math.max(0, at - 1)] ?? null;
     else if ((k === "enter" || k === "space") && this.sel) this.choose(this.sel, cx);
     else if (k === "r") this.checker.checkStale(cx, true);
+    else if (k === "a") toggleChecksOnOpen();
     else return;
     if (this.sel) this.scroll.scroll_to_item(Math.max(0, keys.indexOf(this.sel)));
     cx.stop_propagation();
@@ -255,6 +261,7 @@ export class UsagePopover {
       .child(h_flex().h(HEADER).flex_none().pl(14).pr(8).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().text_size(13).font_semibold().child("Plan usage"))
         .child(div().flex_1())
+        .child(onOpenSwitch(t))
         .child(div().id("usage-refresh-all").size(24).flex().items_center().justify_center().rounded(5).cursor_pointer()
           .text_color(busy ? t.accent : t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip(busy ? "Checking…" : "Check every agent again (r)").accessibility_label("Check every agent again")
@@ -262,7 +269,8 @@ export class UsagePopover {
           .child(svg("mods/canopy-status/refresh.svg").size(12).when(busy, (el) => el.spin(SPIN_MS)))))
       .child(v_flex().id("usage-body").h(height - HEADER - FOOTER).py(4).overflow_y_scrollbar().track_scroll(this.scroll).children(body))
       .child(h_flex().h(FOOTER).flex_none().px(14).gap(12).items_center().border_t(1).border_color(t.border).text_size(10.5)
-        .child(hint(t, "↑↓", "select")).child(hint(t, "↵", "show in bar")).child(hint(t, "r", "check again")));
+        .child(hint(t, "↑↓", "select")).child(hint(t, "↵", "show in bar")).child(hint(t, "r", "check again"))
+        .child(hint(t, "a", "on open")));
   }
 
   // One meter: radio, agent mark, name and plan, when it was checked; a bar per window; extra limits and notes.
@@ -291,6 +299,19 @@ export class UsagePopover {
       .when(Boolean(m.note), (el) => el.child(detail(t, m.note)))
       .when(m.stale, (el) => el.child(detail(t, `Last check failed: ${m.failure}`, t.blocked)));
   }
+}
+
+// "Check on open": a small switch in the header; off, opening only shows the last numbers.
+function onOpenSwitch(t) {
+  const on = checksOnOpen();
+  const tip = on ? "Opening this re-checks agents not checked in the last 10 minutes (a)" : "Opening this shows the last numbers without checking (a)";
+  return h_flex().id("usage-check-on-open").h(24).px(6).gap(6).items_center().rounded(5).cursor_pointer()
+    .text_size(11).text_color(on ? t.muted : t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+    .tooltip(tip).accessibility_label(`Check on open: ${on ? "on" : "off"}`)
+    .on_click((_e, cx) => { toggleChecksOnOpen(); cx.notify(); })
+    .child("Check on open")
+    .child(div().w(24).h(14).flex_none().rounded(7).relative().bg(on ? t.accent : t.input)
+      .child(div().absolute().top(2).left(on ? 12 : 2).size(10).rounded(5).bg(on ? t.accent_foreground : t.muted).transition("left", 140)));
 }
 
 // The "shown in the bar" mark: a ring, filled when chosen.

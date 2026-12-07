@@ -286,7 +286,8 @@ export default class Agents extends View {
         .filter((a) => !a.address.includes("/") && isJcodeAgent(a))
         .map((a) => {
           const t = termByAddr.get(a.address);
-          return `${a.address}:${t?.foreground?.pid ?? ""}:${t?.labels?.["jcode.client"] ?? ""}`;
+          const pendingTitle = this.jcode?.[a.address]?.title ? "" : String(a.seq ?? "");
+          return `${a.address}:${t?.foreground?.pid ?? ""}:${t?.labels?.["jcode.client"] ?? ""}:${pendingTitle}`;
         })
         .join("|");
       if (sig !== this.jcodeSig) {
@@ -350,12 +351,13 @@ export default class Agents extends View {
     const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
     // A name given on the Workspace Board wins over both.
     const board = shared("board");
+    const prs = shared("board.prs")?.prs ?? null;
     const displays = new Map(list.map(a => {
       const tab = tabs.get(a.tab);
       const many = tabCounts.get(a.tab) > 1;
       const term = termByAddr.get(a.address);
       const client = term?.labels?.["jcode.client"] ?? null;
-      const d = resolveAgentDisplay({ agent: a, tab, many, jcode: this.jcode?.[a.address], client });
+      const d = resolveAgentDisplay({ agent: a, tab, many, jcode: this.jcode?.[a.address], client, prs });
       const alias = boardAlias(board, a, many, term);
       return [a.address, alias ? { ...d, label: alias } : d];
     }));

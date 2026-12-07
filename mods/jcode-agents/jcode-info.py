@@ -36,6 +36,22 @@ EMOJI = {
 }
 
 
+def session_title(meta):
+    title = (meta.get("title") or "").strip()
+    if title.endswith("…") and "https://github.com/" in title:
+        for msg in meta.get("messages") or []:
+            if msg.get("role") != "user":
+                continue
+            for block in msg.get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    text = (block.get("text") or "").strip()
+                    if text and not text.startswith("<system-reminder>"):
+                        first_line = text.splitlines()[0].strip()
+                        if first_line:
+                            return first_line[:200]
+    return title
+
+
 def load(path, default):
     try:
         with open(path) as f:
@@ -88,7 +104,7 @@ def main(addrs):
         out[addr] = {
             "session": short,
             "emoji": EMOJI.get(short, "🤖"),
-            "title": meta.get("title") or "",
+            "title": session_title(meta),
             "server": srv.get("name") or "",
             "server_icon": srv.get("icon") or "",
         }

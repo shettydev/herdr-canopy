@@ -143,12 +143,12 @@ describe("jcode-agents resolveAgentDisplay", () => {
     const agent = { address: "t4h", app: "jcode", program: jcodeProgram, title: "🌐 jcode/creek Raccoon · last ~3s" };
     const tab = { id: "tb-canopy", name: "herdr-canopy", named: true };
     const lead = { terminal: "t4h", program: jcodeProgram, title: "🌐 jcode/creek Raccoon · last ~3s" };
-    const jcode = { session: "raccoon", emoji: "🦝", server: "creek", server_icon: "💧", title: "hi" };
+    const jcode = { session: "raccoon", emoji: "🦝", server: "creek", server_icon: "💧", title: "" };
 
     const result = resolveAgentDisplay({ agent, tab, lead, many: true, jcode });
 
     assert.equal(result.emoji, "🦝");
-    assert.equal(result.label, "jcode/creek Raccoon · last ~3s");
+    assert.equal(result.label, "jcode/creek Raccoon");
   });
 
   it("strips multiple leading emojis from a jcode live title while keeping the session emoji", () => {
@@ -239,7 +239,7 @@ describe("jcode-agents resolveAgentDisplay", () => {
     const result = resolveAgentDisplay({ agent, tab, jcode: staleJcode, client: "Bonehound 🦴" });
 
     assert.equal(result.emoji, "🦴");
-    assert.equal(result.label, "jcode/station Bonehound · last ~5s");
+    assert.equal(result.label, "jcode/station Bonehound");
   });
 
   it("uses the live jcode.client emoji when jcode-info falls back to robot", () => {
@@ -250,7 +250,75 @@ describe("jcode-agents resolveAgentDisplay", () => {
     const result = resolveAgentDisplay({ agent, tab, jcode, client: "Duckling 🐤" });
 
     assert.equal(result.emoji, "🐤");
-    assert.equal(result.label, "jcode/station Duckling · +6 -1");
+    assert.equal(result.label, "jcode/station Duckling");
+  });
+
+  it("uses jcode session title instead of generic jcode/server Name placeholder", () => {
+    const agent = { address: "t1n", app: "jcode", program: jcodeProgram, title: "🌐 jcode/station Hibiscus · last ~49s" };
+    const tab = { id: "tb16", name: "jovial", named: true };
+    const jcode = {
+      session: "hibiscus",
+      emoji: "🌺",
+      server: "station",
+      server_icon: "🚉",
+      title: "Need you to fix this issue locally, so that I can test it: https…",
+    };
+
+    const result = resolveAgentDisplay({ agent, tab, jcode, client: "Hibiscus 🌺" });
+
+    assert.equal(result.emoji, "🌺");
+    assert.equal(result.label, "Need you to fix this issue locally, so that I can test it");
+  });
+
+  it("formats GitHub PR URL jcode session titles with PR number and cached PR title", () => {
+    const agent = { address: "t10p", app: "jcode", program: jcodeProgram, title: "🌐 jcode/station Seedling · +44 -3 · last ~2m20s" };
+    const tab = { id: "tb17", name: "AI", named: true };
+    const jcode = {
+      session: "seedling",
+      emoji: "🌱",
+      server: "station",
+      server_icon: "🚉",
+      title: "https://github.com/gamersbergofficial/gamersberg-core/pull/2068…",
+    };
+    const prs = {
+      "gamersbergofficial/gamersberg-core#2068": { title: "feat(friends): group photo on create" },
+    };
+
+    const withPr = resolveAgentDisplay({ agent, tab, jcode, client: "Seedling 🌱", prs });
+    assert.equal(withPr.emoji, "🌱");
+    assert.equal(withPr.label, "PR #2068 · feat(friends): group photo on create");
+
+    const withoutPr = resolveAgentDisplay({ agent, tab, jcode, client: "Seedling 🌱" });
+    assert.equal(withoutPr.emoji, "🌱");
+    assert.equal(withoutPr.label, "PR #2068");
+  });
+
+  it("prefers jcode's custom live OSC topic title over raw jcode.title and strips trailing telemetry", () => {
+    const agent = { address: "t10q", app: "jcode", program: jcodeProgram, title: "🌐 PR 2062 review follow-up · +4 -2 · work ~3m28s" };
+    const tab = { id: "tb18", name: "AI", named: true };
+    const jcode = {
+      session: "palmtree",
+      emoji: "🌴",
+      server: "station",
+      server_icon: "🚉",
+      title: "https://github.com/gamersbergofficial/gamersberg-core/pull/2062…",
+    };
+
+    const result = resolveAgentDisplay({ agent, tab, jcode, client: "Palmtree 🌴" });
+
+    assert.equal(result.emoji, "🌴");
+    assert.equal(result.label, "PR 2062 review follow-up");
+  });
+
+  it("shows short jcode session titles like 'hi' over the generic placeholder", () => {
+    const agent = { address: "t8j", app: "jcode", program: jcodeProgram, title: "🌐 jcode/station Ant · last ~4s" };
+    const tab = { id: "tb19", name: "AI", named: true };
+    const jcode = { session: "ant", emoji: "🐜", server: "station", server_icon: "🚉", title: "hi" };
+
+    const result = resolveAgentDisplay({ agent, tab, jcode, client: "Ant 🐜" });
+
+    assert.equal(result.emoji, "🐜");
+    assert.equal(result.label, "hi");
   });
 });
 

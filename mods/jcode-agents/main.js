@@ -3,7 +3,8 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, exec, appHome, checking } from "herdr";
-import { isJcodeAgent, resolveAgentDisplay, boardAlias } from "./label.js";
+import { isJcodeAgent, resolveAgentDisplay, boardAlias, parseJcodeClient } from "./label.js";
+import { NAME_OWNER_KEY, reviewSessionNames, applyDeadPid } from "./session-owner.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -26,16 +27,6 @@ function toggleSidebar() {
   run("layout.resize", { id: "sidebar", px: narrow() ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44 });
 }
 
-function leadPanes(all) {
-  const leads = new Map();
-  for (const p of all) {
-    if (!p.terminal) continue;
-    const current = leads.get(p.tab);
-    // First agent, else first focused terminal, else first terminal in the tab.
-    if (!current || (!current.program?.agent && (p.program?.agent || (!current.focused && p.focused)))) leads.set(p.tab, p);
-  }
-  return leads;
-}
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 // A sub-agent without a pane isn't in agents(): its raw word, error counting as
 // blocked. It's never done: it reports to its parent, and the parent's done is the news.
@@ -81,14 +72,23 @@ export default class Agents extends View {
     cx.timer.every(30000, (cx) => cx.notify());
     // jcode sessions: terminal address -> {session, emoji, server, server_icon, title}.
     this.jcode = {};
+    this.jcodeSig = "";
+    this.namesChecked = new Map();
     if (checking()) return;
     cx.timer.every(5000, (cx) => this.refreshJcode(cx));
+    cx.timer.every(1000, () => this.reconcileNames());
     this.refreshJcode(cx);
+    this.reconcileNames();
   }
 
   refreshJcode(cx) {
     const addrs = agents().filter((a) => !a.address.includes("/") && isJcodeAgent(a)).map((a) => a.address);
-    if (!addrs.length) return;
+    if (!addrs.length) {
+      if (Object.keys(this.jcode).length) { this.jcode = {}; cx.notify(); }
+      return;
+    }
+    const live = new Set(addrs);
+    for (const k of Object.keys(this.jcode)) if (!live.has(k)) delete this.jcode[k];
     cx.spawn(async (cx) => {
       try {
         const r = await exec("python3", [`${appHome()}/mods/jcode-agents/jcode-info.py`, ...addrs], { timeout: 10000 });
@@ -98,14 +98,60 @@ export default class Agents extends View {
     });
   }
 
+  // Retires stale Workspace Board agent aliases and pane.rename titles once the
+  // agent session that owned them exits or switches to a new session.
+  reconcileNames() {
+    const list = agents();
+    const board = shared("board") ?? null;
+    const owners = shared(NAME_OWNER_KEY) ?? null;
+    const hasBoardAliases = Boolean(board?.cards && Object.entries(board.cards).some(([k, c]) => k.startsWith("agent:") && c?.alias));
+    if (!owners && !hasBoardAliases && !list.some((a) => a.pane_name)) return;
+
+    const allTerms = terminals();
+    const allPanes = panes();
+    const res = reviewSessionNames({ agents: list, terminals: allTerms, panes: allPanes, board, nameOwners: owners });
+    if (res.board !== board) setShared("board", res.board);
+    if (res.nameOwners !== owners) setShared(NAME_OWNER_KEY, res.nameOwners);
+    for (const p of res.clearPanes) run("pane.rename", { pane: p.pane, name: "" });
+
+    const now = Date.now();
+    for (const s of res.suspects) {
+      if (!Number.isInteger(s.pid) || s.pid <= 0) continue;
+      const key = `${s.address}:${s.pid}`;
+      if (now - (this.namesChecked.get(key) ?? 0) < 5000) continue;
+      this.namesChecked.set(key, now);
+      const on = s.address.includes("/") ? s.address.split("/")[0] : undefined;
+      exec("sh", ["-c", `kill -0 ${s.pid} 2>/dev/null`], { on }).then((r) => {
+        if (r.code === 0) return;
+        const curBoard = shared("board") ?? null;
+        const curOwners = shared(NAME_OWNER_KEY) ?? null;
+        const curPane = panes().find((p) => p.terminal === s.address);
+        const applied = applyDeadPid({
+          suspect: s,
+          board: curBoard,
+          nameOwners: curOwners,
+          currentPaneName: curPane?.name ?? null,
+        });
+        if (applied.board !== curBoard) setShared("board", applied.board);
+        if (applied.nameOwners !== curOwners) setShared(NAME_OWNER_KEY, applied.nameOwners);
+        if (applied.clearPane && (curPane?.pane ?? s.pane)) {
+          run("pane.rename", { pane: curPane?.pane ?? s.pane, name: "" });
+        }
+      }).catch(() => {});
+    }
+  }
+
   // Stamps agents whose state changed. Done and idle count as one: looking at a
   // finished agent turns done into idle, and looking isn't the agent doing anything.
-  track(list, now) {
+  track(list, now, termByAddr) {
     let dirty = false;
     for (const a of list) {
       const s = a.status === "done" ? "idle" : a.status;
-      if (this.changed[a.address]?.s === s) continue;
-      this.changed[a.address] = { s, at: now };
+      const t = termByAddr.get(a.address);
+      const runKey = `${a.app ?? a.program?.key ?? ""}:${t?.labels?.["jcode.client"] ?? ""}`;
+      const prev = this.changed[a.address];
+      if (prev?.s === s && prev?.run === runKey) continue;
+      this.changed[a.address] = { s, at: a.since ?? now, run: runKey };
       dirty = true;
     }
     if (!dirty) return;
@@ -136,7 +182,7 @@ export default class Agents extends View {
   }
 
   since(a) {
-    return this.changed[a.address]?.at ?? 0;
+    return a.since ?? this.changed[a.address]?.at ?? 0;
   }
 
   rank(a) {
@@ -230,10 +276,24 @@ export default class Agents extends View {
     let list = agents();
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
+    const termByAddr = new Map(all.map((t) => [t.address, t]));
     this.migratePins(all);
     const shown = focused()?.agent;
     const now = Date.now();
-    this.track(list, now);
+    this.track(list, now, termByAddr);
+    if (!checking()) {
+      const sig = list
+        .filter((a) => !a.address.includes("/") && isJcodeAgent(a))
+        .map((a) => {
+          const t = termByAddr.get(a.address);
+          return `${a.address}:${t?.foreground?.pid ?? ""}:${t?.labels?.["jcode.client"] ?? ""}`;
+        })
+        .join("|");
+      if (sig !== this.jcodeSig) {
+        this.jcodeSig = sig;
+        this.refreshJcode(cx);
+      }
+    }
     // A kept sub-agent (one with a pane) is in agents() too: where a tree shows
     // it, it gets no row of its own, unless it's pinned.
     const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
@@ -287,16 +347,16 @@ export default class Agents extends View {
     // A row reads "space \u00b7 detail": the detail is its Workspace Board name, else the
     // agent's own title (label.js), else its tab's name; never an automatic tab number unless two rows would
     // otherwise read the same.
-    // Read the pane snapshot once: every host read copies the whole list into JS.
-    const leads = leadPanes(panes());
     const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
     // A name given on the Workspace Board wins over both.
     const board = shared("board");
     const displays = new Map(list.map(a => {
       const tab = tabs.get(a.tab);
       const many = tabCounts.get(a.tab) > 1;
-      const d = resolveAgentDisplay({ agent: a, tab, lead: leads.get(a.tab), many, jcode: this.jcode?.[a.address] });
-      const alias = boardAlias(board, a, many);
+      const term = termByAddr.get(a.address);
+      const client = term?.labels?.["jcode.client"] ?? null;
+      const d = resolveAgentDisplay({ agent: a, tab, many, jcode: this.jcode?.[a.address], client });
+      const alias = boardAlias(board, a, many, term);
       return [a.address, alias ? { ...d, label: alias } : d];
     }));
     const label = (a) => displays.get(a.address).label;
@@ -308,7 +368,9 @@ export default class Agents extends View {
     }
 
     const row = (a, i, subs = []) => {
-      const jc = this.jcode?.[a.address];
+      const rawJc = this.jcode?.[a.address];
+      const liveClient = parseJcodeClient(termByAddr.get(a.address)?.labels?.["jcode.client"] ?? null);
+      const jc = rawJc && (!liveClient || !rawJc.session || rawJc.session.toLowerCase() === liveClient.name) ? rawJc : null;
       const emoji = displays.get(a.address).emoji;
       const pic = emoji
         ? div().id(`jc-${a.address}`).w(16).h(16).flex_none().flex().items_center().justify_center().text_size(13)

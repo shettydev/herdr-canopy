@@ -25,7 +25,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { spaces, panes, agents, theme, run, props, closeOverlay, openOverlay, shared, setShared, settings, checking } from "herdr";
+import { spaces, panes, agents, terminals, theme, run, props, closeOverlay, openOverlay, shared, setShared, settings, checking } from "herdr";
 import {
   ICONS, COLORS, DEFAULT_STATUSES, loadBoard, statusOf, columnIds, moveCard, toggleCollapsed,
   locate, firstCard, step, neighbour, reorderTarget, urgency, attentionQueue, nextInQueue,
@@ -129,6 +129,19 @@ function tabLabel(tab, lead) {
 // session title without "OC | "), else its pane's name, else its program.
 function agentLabel(a) {
   return agentTitle(a) ?? a.pane_name ?? a.program?.name ?? a.address;
+}
+
+// Stamps the running session that owns a Workspace Board alias on an agent card,
+// matching mods/jcode-agents/session-owner.js so jcode-agents retires the alias
+// when that session exits or switches.
+function aliasOwnerOf(agent) {
+  if (!agent) return null;
+  const term = terminals().find((t) => t.address === agent.address);
+  const pid = typeof term?.foreground?.pid === "number" ? term.foreground.pid : null;
+  const app = String(agent.app || agent.program?.key || "").trim().toLowerCase() || null;
+  const rawClient = term?.labels?.["jcode.client"];
+  const client = typeof rawClient === "string" && rawClient.trim() ? rawClient.trim() : null;
+  return (pid != null || app || client) ? { pid, app, client, titled: Boolean(agentTitle(agent)) } : null;
 }
 
 // One card per tab: a tab is one piece of work in a space. With `perAgent`, a tab with agents
@@ -279,7 +292,16 @@ export default class Board extends View {
       const text = r.input.value().trim();
       this.update((b) => {
         const c = { ...(b.cards[r.id] ?? { status: statusOf(b, r.id) }) };
-        if (!text || text === sp?.name) delete c.alias; else c.alias = text;
+        if (!text || text === sp?.name) {
+          delete c.alias;
+          delete c.aliasOwner;
+        } else {
+          c.alias = text;
+          if (sp?.kind === "agent") {
+            const owner = aliasOwnerOf(sp.agent);
+            if (owner) c.aliasOwner = owner; else delete c.aliasOwner;
+          }
+        }
         b.cards[r.id] = c;
       });
     }
@@ -980,7 +1002,7 @@ export default class Board extends View {
       .on_mouse_down_out((_e, cx) => { this.menu = null; cx.notify(); })
       .child(item("m-open", "open", sp.kind === "agent" ? "Open agent" : "Open tab", () => this.open(sp.id), { hint: "↵" }))
       .child(item("m-rename", "pencil", "Rename on board", (cx) => this.startRename(sp.id, cx), { hint: "R" }))
-      .when(Boolean(card.alias), (el) => el.child(item("m-reset", "reset", `Use “${sp.name}”`, () => this.update((x) => { const k = { ...(x.cards[sp.id] ?? {}) }; delete k.alias; x.cards[sp.id] = k; }))))
+      .when(Boolean(card.alias), (el) => el.child(item("m-reset", "reset", `Use “${sp.name}”`, () => this.update((x) => { const k = { ...(x.cards[sp.id] ?? {}) }; delete k.alias; delete k.aliasOwner; x.cards[sp.id] = k; }))))
       .child(item("m-pin", card.pinned ? "pin-off" : "pin", card.pinned ? "Unpin" : "Pin", () => this.setPinned(sp.id, !card.pinned), { hint: "P" }))
       .child(div().h(1).my(4).bg(c.border))
       .child(div().px(8).pb(2).text_size(10.5).text_color(c.dim).child("Move to"))

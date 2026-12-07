@@ -59,6 +59,26 @@ export function agentTitle(a) {
   return t;
 }
 
+export function isExplicitUntitled(a) {
+  const raw = String(a?.title ?? "");
+  if (/^[~/]|^[A-Za-z]:\\/.test(raw.replace(/^[^\p{L}\p{N}~/\\]+/u, ""))) return false;
+  const rule = TITLE_RULES[kindOf(a)];
+  if (!rule?.untitled) return false;
+  let t = clean(raw);
+  if (rule.prefix) t = t.replace(rule.prefix, "").trim();
+  return Boolean(t) && rule.untitled.test(t);
+}
+
+export function parseJcodeClient(label) {
+  const text = typeof label === "string" ? label.trim() : "";
+  if (!text) return null;
+  const parts = text.split(/\s+/);
+  const tail = parts.length > 1 ? parts[parts.length - 1] : null;
+  const emoji = tail && LEADING_EMOJI.exec(tail)?.[0] === tail ? tail : null;
+  const name = (emoji ? parts.slice(0, -1).join(" ") : text).trim().toLowerCase();
+  return name ? { name, emoji } : null;
+}
+
 // The agent's own title wins, even over a tab someone named; the tab's name is for an agent
 // that hasn't produced a title yet. (A name given on the Workspace Board wins over both: main.js.)
 function titleWithSource(tab, l) {
@@ -71,33 +91,57 @@ export function title(tab, l) {
 }
 
 // The name someone gave this agent on the Workspace Board (shared "board"), or null.
-// An agent card's own name wins; its tab card's name counts only when the agent is the tab's
-// only one, so agents sharing a tab don't all read the same. Card ids match mods/board:
-// a tab id, or "agent:<address>".
-export function boardAlias(board, agent, many = false) {
+// An agent card's own name wins (unless its aliasOwner already disagrees with the live
+// session); its tab card's name counts only when the agent is the tab's only one, so
+// agents sharing a tab don't all read the same. Card ids match mods/board: a tab id,
+// or "agent:<address>".
+export function boardAlias(board, agent, many = false, terminal = null) {
   const cards = board && typeof board === "object" && board.cards && typeof board.cards === "object" ? board.cards : {};
   const named = (id) => {
     const alias = cards[id]?.alias;
     return typeof alias === "string" && alias.trim() ? alias.trim() : null;
   };
-  return named(`agent:${agent?.address}`) ?? (many ? null : named(agent?.tab));
+  const agentCard = cards[`agent:${agent?.address}`];
+  const own = named(`agent:${agent?.address}`);
+  if (own) {
+    const owner = agentCard?.aliasOwner;
+    if (owner && typeof owner === "object") {
+      const app = String(agent?.app || agent?.program?.key || "").trim().toLowerCase() || null;
+      const rawClient = terminal?.labels?.["jcode.client"];
+      const client = typeof rawClient === "string" && rawClient.trim() ? rawClient.trim() : null;
+      if ((owner.app && app && owner.app !== app)
+        || (owner.client && client && owner.client !== client)
+        || (owner.titled && isExplicitUntitled(agent))) {
+        return many ? null : named(agent?.tab);
+      }
+    }
+    return own;
+  }
+  return many ? null : named(agent?.tab);
 }
 
 // Resolves a row's leading jcode emoji and text label without duplicating icons
 // that jcode puts at the start of its live terminal title (e.g. "🐗 jcode/creek Boar"
-// or "🌐 jcode/creek Raccoon · last ~3s").
-export function resolveAgentDisplay({ agent, tab, lead, many = false, jcode = null }) {
+// or "🌐 jcode/creek Raccoon · last ~3s"). Always reads the agent's own title (never
+// another pane's lead title), and ignores stale jcode-info when the live jcode.client
+// label belongs to a newer session.
+export function resolveAgentDisplay({ agent, tab, lead, many = false, jcode = null, client = null }) {
+  const source = agent ?? lead;
   const raw = tab
-    ? titleWithSource(many ? { ...tab, named: false } : tab, many ? agent : lead)
+    ? titleWithSource(many ? { ...tab, named: false } : tab, source)
     : (() => {
-        const live = agentTitle(agent);
-        return live ? { text: live, live: true } : { text: agent?.program?.name || "", live: false };
+        const live = agentTitle(source);
+        return live ? { text: live, live: true } : { text: source?.program?.name || "", live: false };
       })();
 
-  const isJcode = Boolean(jcode) || isJcodeAgent(agent);
+  const liveClient = parseJcodeClient(client);
+  const freshJcode = jcode && (!liveClient || !jcode.session || jcode.session.toLowerCase() === liveClient.name) ? jcode : null;
+  const isJcode = Boolean(freshJcode || liveClient) || isJcodeAgent(agent);
   if (!isJcode) return { emoji: null, label: raw.text };
 
-  const knownEmoji = jcode?.emoji && jcode.emoji !== "🤖" ? jcode.emoji : null;
+  const jcodeEmoji = freshJcode?.emoji && freshJcode.emoji !== "🤖" ? freshJcode.emoji : null;
+  const knownEmoji = jcodeEmoji ?? liveClient?.emoji ?? null;
+  const fallbackEmoji = knownEmoji ?? freshJcode?.emoji ?? null;
 
   if (raw.live) {
     const { first, rest } = stripLeadingEmojis(raw.text);
@@ -107,16 +151,16 @@ export function resolveAgentDisplay({ agent, tab, lead, many = false, jcode = nu
         label: rest || raw.text,
       };
     }
-    return { emoji: jcode?.emoji ?? null, label: raw.text };
+    return { emoji: fallbackEmoji, label: raw.text };
   }
 
-  if (jcode?.emoji) {
+  if (fallbackEmoji) {
     const leading = LEADING_EMOJI.exec(raw.text)?.[0] ?? null;
-    if (leading && sameEmoji(leading, jcode.emoji)) {
+    if (leading && sameEmoji(leading, fallbackEmoji)) {
       const stripped = raw.text.slice(leading.length).trim();
-      return { emoji: jcode.emoji, label: stripped || raw.text };
+      return { emoji: fallbackEmoji, label: stripped || raw.text };
     }
-    return { emoji: jcode.emoji, label: raw.text };
+    return { emoji: fallbackEmoji, label: raw.text };
   }
 
   return { emoji: null, label: raw.text };

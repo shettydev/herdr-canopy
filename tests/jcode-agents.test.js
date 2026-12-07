@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { clean, resolveAgentDisplay, boardAlias } from "../mods/jcode-agents/label.js";
+import { clean, resolveAgentDisplay, boardAlias, isExplicitUntitled } from "../mods/jcode-agents/label.js";
 
 describe("jcode-agents boardAlias", () => {
   const agent = { address: "t7", tab: "tb1" };
@@ -21,6 +21,34 @@ describe("jcode-agents boardAlias", () => {
     assert.equal(boardAlias(undefined, agent), null);
     assert.equal(boardAlias({ cards: { "agent:t7": { alias: "  " } } }, agent), null);
     assert.equal(boardAlias({ cards: { "agent:t7": { alias: 3 } } }, agent), null);
+  });
+
+  it("ignores a stale agent alias immediately when aliasOwner belongs to another app, jcode client, or pre-reset session", () => {
+    const jcodeProg = { key: "jcode", name: "jcode", agent: true };
+    const ocProg = { key: "opencode", name: "OpenCode", agent: true };
+    const diffAppBoard = {
+      cards: { "agent:t7": { alias: "Old OC", aliasOwner: { pid: 100, app: "opencode", client: null, titled: true } } },
+    };
+    assert.equal(
+      boardAlias(diffAppBoard, { address: "t7", tab: "tb1", app: "jcode", program: jcodeProg, title: "🦴 jcode/station Bonehound" }, false, { labels: { "jcode.client": "Bonehound 🦴" } }),
+      null,
+    );
+
+    const diffClientBoard = {
+      cards: { "agent:t7": { alias: "Old jcode", aliasOwner: { pid: 200, app: "jcode", client: "Iwazaru 🙊", titled: true } } },
+    };
+    assert.equal(
+      boardAlias(diffClientBoard, { address: "t7", tab: "tb1", app: "jcode", program: jcodeProg, title: "🦴 jcode/station Bonehound" }, false, { labels: { "jcode.client": "Bonehound 🦴" } }),
+      null,
+    );
+
+    const resetBoard = {
+      cards: { "agent:t7": { alias: "Old OC", aliasOwner: { pid: 300, app: "opencode", client: null, titled: true } } },
+    };
+    assert.equal(
+      boardAlias(resetBoard, { address: "t7", tab: "tb1", app: "opencode", program: ocProg, title: "OC | New session - 2026-12-07T09:00:00.000Z" }, false, { labels: {} }),
+      null,
+    );
   });
 });
 
@@ -191,5 +219,57 @@ describe("jcode-agents resolveAgentDisplay", () => {
     assert.equal(result.emoji, null);
     assert.equal(result.label, "🔴 login fix");
     assert.equal(clean("✦ 🔴 login fix"), "🔴 login fix");
+  });
+
+  it("uses the agent's own title instead of another pane's lead title when many is false", () => {
+    const agent = { address: "t2", app: "opencode", program: opencodeProgram, title: "OC | New session - 2026-12-07T09:00:00.000Z" };
+    const tab = { id: "tb13", name: "AI", named: true };
+    const lead = { terminal: "t1", app: "opencode", program: opencodeProgram, title: "OC | Old PR from pane 1" };
+
+    const result = resolveAgentDisplay({ agent, tab, lead, many: false, jcode: null });
+
+    assert.equal(result.label, "AI");
+  });
+
+  it("ignores stale jcode-info cache when the live jcode.client label belongs to a newer session", () => {
+    const agent = { address: "t8j", app: "jcode", program: jcodeProgram, title: "🌐 jcode/station Bonehound · last ~5s" };
+    const tab = { id: "tb14", name: "AI", named: true };
+    const staleJcode = { session: "iwazaru", emoji: "🙊", server: "station", server_icon: "🚉", title: "" };
+
+    const result = resolveAgentDisplay({ agent, tab, jcode: staleJcode, client: "Bonehound 🦴" });
+
+    assert.equal(result.emoji, "🦴");
+    assert.equal(result.label, "jcode/station Bonehound · last ~5s");
+  });
+
+  it("uses the live jcode.client emoji when jcode-info falls back to robot", () => {
+    const agent = { address: "t10p", app: "jcode", program: jcodeProgram, title: "🌐 jcode/station Duckling · +6 -1" };
+    const tab = { id: "tb15", name: "AI", named: true };
+    const jcode = { session: "duckling", emoji: "🤖", server: "station", server_icon: "🚉", title: "" };
+
+    const result = resolveAgentDisplay({ agent, tab, jcode, client: "Duckling 🐤" });
+
+    assert.equal(result.emoji, "🐤");
+    assert.equal(result.label, "jcode/station Duckling · +6 -1");
+  });
+});
+
+describe("jcode-agents isExplicitUntitled", () => {
+  const opencode = { key: "opencode", name: "OpenCode", agent: true };
+  const claude = { key: "claude", name: "Claude Code", agent: true };
+  const jcode = { key: "jcode", name: "jcode", agent: true };
+
+  it("matches explicit untitled session markers", () => {
+    assert.equal(isExplicitUntitled({ app: "opencode", program: opencode, title: "OC | New session - 2026-12-07T09:00:00.000Z" }), true);
+    assert.equal(isExplicitUntitled({ app: "opencode", program: opencode, title: "OpenCode" }), true);
+    assert.equal(isExplicitUntitled({ app: "claude", program: claude, title: "✳ Claude Code" }), true);
+    assert.equal(isExplicitUntitled({ app: "jcode", program: jcode, title: "jcode" }), true);
+  });
+
+  it("does not treat paths, user@host, empty strings, or real titles as explicit untitled", () => {
+    assert.equal(isExplicitUntitled({ app: "opencode", program: opencode, title: "OC | Review PR 285" }), false);
+    assert.equal(isExplicitUntitled({ app: "claude", program: claude, title: "~/projects/app" }), false);
+    assert.equal(isExplicitUntitled({ app: "jcode", program: jcode, title: "shetty@host:~/app" }), false);
+    assert.equal(isExplicitUntitled({ app: "opencode", program: opencode, title: "" }), false);
   });
 });

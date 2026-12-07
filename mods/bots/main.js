@@ -83,7 +83,8 @@ export default class Bots extends View {
     this.automations = [];
     this.loading = true;
     this.starting = new Set();
-    this.watches = [];
+    this.watches = new Map(); // dir -> its pending watch (one per folder, replaced each event)
+    this.shown = "";          // what the list showed last, to skip redraws when nothing changed
 
     if (checking()) {
       this.loading = false;
@@ -91,29 +92,32 @@ export default class Bots extends View {
     }
 
     this.refresh(cx);
-    this.watchDir(templatesDir(), cx);
-    this.watchDir(botsDir(), cx);
-    this.watchDir(`${appHome()}/data/automations`, cx);
-    cx.timer.every(15_000, (cx) => {
+    this.watchDir(templatesDir(), cx, () => this.loadBots());
+    this.watchDir(botsDir(), cx, () => this.loadBots());
+    // Only the runner's automation list is read from here; templates come from the watches above.
+    this.watchDir(`${appHome()}/data/automations`, cx, () => this.loadAutomations());
+    // A backstop for changes a watch missed (a folder made after start). Every redraw of a mod
+    // redraws the whole window, so it only redraws when the list changed.
+    cx.timer.every(60_000, (cx) => {
       if (window()?.visible === false) return;
       this.refresh(cx);
     });
   }
 
   async close() {
-    for (const w of this.watches) w?.cancel();
+    for (const w of this.watches.values()) w?.cancel();
   }
 
-  watchDir(dir, cx) {
+  watchDir(dir, cx, load) {
     cx.spawn(async (cx) => {
       for (;;) {
         try {
           const w = watchFolder(dir);
-          this.watches.push(w);
+          this.watches.set(dir, w);
           const changed = await w;
           if (!changed.length) break;
-          await this.loadBots();
-          cx.notify();
+          await load();
+          if (this.changed()) cx.notify();
         } catch {
           await cx.sleep(5000);
         }
@@ -129,6 +133,7 @@ export default class Bots extends View {
     this.spinning = manual;
     this.refreshed = false;
     if (manual) cx.notify();
+    const wasLoading = this.loading;
     cx.spawn(async (cx) => {
       const started = Date.now();
       await this.loadBots();
@@ -137,7 +142,7 @@ export default class Bots extends View {
       this.refreshing = false;
       this.spinning = false;
       this.refreshed = manual;
-      cx.notify();
+      if (this.changed() || manual || wasLoading) cx.notify();
       if (manual) {
         await cx.sleep(1400);
         this.refreshed = false;
@@ -210,6 +215,12 @@ export default class Bots extends View {
     }
 
     // 3. Load automation references from runner snapshot
+    await this.loadAutomations();
+
+    this.bots = [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async loadAutomations() {
     try {
       const stRaw = await readTextFile(stateFile());
       const st = stRaw ? JSON.parse(stRaw) : null;
@@ -217,8 +228,14 @@ export default class Bots extends View {
     } catch {
       this.automations = [];
     }
+  }
 
-    this.bots = [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+  // True when the bots or the automations that use them differ from the last call.
+  changed() {
+    const key = JSON.stringify([this.bots, this.automations.map((a) => [a.id, a.name, a.enabled, a.action, a.runningRun?.id ?? null, a.lastRun?.id ?? null])]);
+    if (key === this.shown) return false;
+    this.shown = key;
+    return true;
   }
 
   liveInstance(botId) {

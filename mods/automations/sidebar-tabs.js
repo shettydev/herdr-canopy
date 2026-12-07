@@ -1,7 +1,7 @@
 import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { layout, run, theme, notify, watchFolder, readTextFile, window, settings } from "herdr";
-import { CHROME_ICON, ICON, dataDir, findNode, isNarrow, readRunnerState } from "./utils.js";
+import { CHROME_ICON, ICON, dataDir, findNode, isNarrow, readRunnerState, runnerStateKey } from "./utils.js";
 
 const TABS = [
   { id: "spaces", label: "Spaces", short: "Spaces", icon: CHROME_ICON("layers") },
@@ -38,9 +38,8 @@ export class SidebarTabsController {
           this.watch = watchFolder(dataDir());
           const changed = await this.watch;
           if (!changed.length) break;
-          await this.loadNow();
+          if (await this.loadNow()) cx.notify();
           await this.drainNotifications();
-          cx.notify();
         } catch {
           await cx.sleep(3000);
         }
@@ -50,14 +49,19 @@ export class SidebarTabsController {
 
   reload(cx) {
     cx.spawn(async (cx) => {
-      await this.loadNow();
+      if (await this.loadNow()) cx.notify();
       await this.drainNotifications();
-      cx.notify();
     });
   }
 
+  // True when the tab bar would draw differently (it shows running and unread counts).
+  // Every redraw of a mod redraws the whole window, so an unchanged state skips it.
   async loadNow() {
     this.state = await readRunnerState();
+    const key = runnerStateKey(this.state);
+    if (key === this.stateKey) return false;
+    this.stateKey = key;
+    return true;
   }
 
   async drainNotifications() {

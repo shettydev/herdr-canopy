@@ -90,6 +90,7 @@ class AutomationRunner {
 
     await this.loadModules();
     await this.reloadAutomations();
+    await this.store.writeHeartbeat();
     await this.writeStateSnapshot();
 
     this.startWatchers();
@@ -100,6 +101,8 @@ class AutomationRunner {
     }, 1000);
 
     const heartbeatInterval = setInterval(() => {
+      // Liveness every 10s in its own file; state.json only when something in it changed.
+      this.store.writeHeartbeat().catch((e) => this.log.warn("heartbeat error", { error: String(e) }));
       this.writeStateSnapshot().catch((e) => this.log.warn("snapshot error", { error: String(e) }));
     }, 10_000);
 

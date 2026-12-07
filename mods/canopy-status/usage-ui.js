@@ -10,11 +10,11 @@ import { PROVIDERS, parseProvider, meters, activeMeter, ago, timeLeft } from "./
 const STATE = "plan.usage"; // { [provider]: { windows | groups | error | missing, fetchedAt, stale, failure } }
 const CHOSEN = "plan.usage.active"; // the meter key shown in the bar
 
-const ACTIVE_MS = 120000; // the agent in the bar
-const OTHER_MS = 6 * 60000; // the rest
+const ACTIVE_MS = 10 * 60000; // the agent in the bar
+const OTHER_MS = 20 * 60000; // the rest
 const MISSING_MS = 30 * 60000; // a CLI that isn't installed
 const MAX_BACKOFF_MS = 30 * 60000; // after failures: twice as long each time, up to this
-const FRESH_MS = 60000; // opening the popover checks anything older
+const FRESH_MS = 10 * 60000; // opening the popover checks anything older
 const SPIN_MS = 900; // one full turn of the refresh icon
 const RESULT_MS = 2400; // how long the bar's button shows what a click found
 

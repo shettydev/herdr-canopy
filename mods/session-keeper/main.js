@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { spaces, panes, exec, hc, home, appHome, nextCommand, notify, checking } from "herdr";
+import { spaces, panes, terminals, exec, hc, home, appHome, nextCommand, notify, checking } from "herdr";
 import * as fs from "fs/promises";
 
 // session-keeper: remembers every tab (its split layout, each pane's folder and the
@@ -168,12 +168,15 @@ export default class SessionKeeper extends View {
       if (!docTabs || sp.length === 0 || panes().length === 0) return; // not loaded yet
       const paneList = panes().filter((p) => p.terminal);
 
-      // Per-terminal facts, in parallel.
+      // Per-terminal facts, in parallel. Herdr's live terminal list already carries the pid and
+      // foreground process; `hc get` (a process started per pane, every tick) is only the
+      // fallback for a terminal the list doesn't describe.
       const info = {};
+      const known = new Map(terminals().map((t) => [t.address, t]));
       await Promise.all(paneList.map(async (p) => {
         try {
-          const r = await hc(["get", p.terminal]);
-          const t = JSON.parse(r.stdout);
+          let t = known.get(p.terminal);
+          if (!t || typeof t.pid !== "number" || !("foreground" in t)) t = JSON.parse((await hc(["get", p.terminal])).stdout);
           if (t.state !== "live") return;
           const fg = t.foreground || {};
           info[p.terminal] = {

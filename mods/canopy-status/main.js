@@ -11,7 +11,7 @@ import { UsageChecker, UsagePopover, usageChip, usageRefresh, toggleUsage } from
 // one the bar shows. Time left is computed on every render.
 
 const TICK_MS = 30000;
-const PORTS_MS = 4000;
+const PORTS_MS = 15_000;
 
 export default class MyStatus extends View {
   // The palette key as actually bound, not a hardcoded one; without a

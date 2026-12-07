@@ -34,14 +34,36 @@ export function templatesDir() {
   return `${home()}/.config/herdr-core/templates`;
 }
 
+/** The runner's liveness file: rewritten every 10s, outside `dataDir()` so folder watches stay quiet. */
+export function heartbeatFile() {
+  return `${appHome()}/data/automations-heartbeat`;
+}
+
+/**
+ * The runner's snapshot with its freshest heartbeat. The runner rewrites state.json only when
+ * something in it changes and keeps its liveness in `heartbeatFile()`.
+ */
 export async function readRunnerState() {
   try {
-    const raw = await readTextFile(`${dataDir()}/state.json`);
+    const [raw, beat] = await Promise.all([
+      readTextFile(`${dataDir()}/state.json`),
+      readTextFile(heartbeatFile()).catch(() => null),
+    ]);
     if (!raw) return null;
-    return JSON.parse(raw);
+    const state = JSON.parse(raw);
+    const at = Number(beat);
+    if (state && Number.isFinite(at) && at > (state.heartbeatAt ?? 0)) state.heartbeatAt = at;
+    return state;
   } catch {
     return null;
   }
+}
+
+/** What a view of the runner shows: equal keys need no redraw (a newer heartbeat alone doesn't). */
+export function runnerStateKey(state) {
+  if (!state) return "null";
+  const { heartbeatAt: _beat, ...rest } = state;
+  return `${isRunnerAlive(state)}|${JSON.stringify(rest)}`;
 }
 
 export function isRunnerAlive(state) {

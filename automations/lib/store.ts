@@ -55,6 +55,8 @@ export class AutomationStore {
   readonly runsDir: string;
   readonly pidFile: string;
   readonly logFile: string;
+  readonly heartbeatFile: string;
+  private lastSnapshot: string | null = null;
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -62,6 +64,8 @@ export class AutomationStore {
     this.configFile = path.join(dataDir, "config.json");
     this.inboxStateFile = path.join(dataDir, "inbox-state.json");
     this.stateFile = path.join(dataDir, "state.json");
+    // A sibling of the data folder, so the mods' folder watches don't fire every 10s.
+    this.heartbeatFile = path.join(path.dirname(dataDir), "automations-heartbeat");
     this.commandsFile = path.join(dataDir, "commands.jsonl");
     this.notificationsFile = path.join(dataDir, "notifications.jsonl");
     this.kvDir = path.join(dataDir, "kv");
@@ -228,10 +232,27 @@ export class AutomationStore {
     }
   }
 
-  async writeSnapshot(snapshot: Record<string, unknown>): Promise<void> {
+  /**
+   * Writes state.json only when something besides `heartbeatAt` changed. The sidebar mods
+   * watch this folder and redraw Herdr's whole window on every write, so a heartbeat-only
+   * rewrite every 10s cost three redraws and a Bots reload. Liveness goes to
+   * `heartbeatFile` instead, which sits outside the watched folder.
+   */
+  async writeSnapshot(snapshot: Record<string, unknown>): Promise<boolean> {
+    const { heartbeatAt: _beat, ...rest } = snapshot;
+    const key = JSON.stringify(rest);
+    if (key === this.lastSnapshot) return false;
     const tmp = `${this.stateFile}.tmp.${Date.now()}`;
     await fs.writeFile(tmp, JSON.stringify(snapshot, null, 2) + "\n", "utf8");
     await fs.rename(tmp, this.stateFile);
+    this.lastSnapshot = key;
+    return true;
+  }
+
+  async writeHeartbeat(at: number = Date.now()): Promise<void> {
+    const tmp = `${this.heartbeatFile}.tmp.${process.pid}`;
+    await fs.writeFile(tmp, `${at}\n`, "utf8");
+    await fs.rename(tmp, this.heartbeatFile);
   }
 
   async createRunDir(runId: string): Promise<string> {

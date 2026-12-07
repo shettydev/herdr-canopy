@@ -4,7 +4,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, exec, appHome, checking } from "herdr";
 import { isJcodeAgent, resolveAgentDisplay, boardAlias, parseJcodeClient } from "./label.js";
-import { NAME_OWNER_KEY, reviewSessionNames, applyDeadPid } from "./session-owner.js";
+import { NAME_OWNER_KEY, reviewSessionNames, applyDeadPid, namesSignature } from "./session-owner.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -74,14 +74,35 @@ export default class Agents extends View {
     this.jcode = {};
     this.jcodeSig = "";
     this.namesChecked = new Map();
+    // Name review runs when render saw its inputs change (namesSignature), while a suspect
+    // pid waits to be confirmed dead, and every 30s as a backstop. It used to run every
+    // second, reading every agent, terminal and pane on the UI thread each time.
+    this.namesSig = null;
+    this.namesDirty = true;
+    this.reviewedAt = 0;
+    this.suspects = false;
     if (checking()) return;
-    cx.timer.every(5000, (cx) => this.refreshJcode(cx));
-    cx.timer.every(1000, () => this.reconcileNames());
+    // Sessions and servers follow render's signature at once; this only catches a renamed
+    // session. Each check starts Python (~125 ms), so not every 5s.
+    cx.timer.every(15000, (cx) => this.refreshJcode(cx));
+    cx.timer.every(1000, () => this.maybeReconcileNames());
     this.refreshJcode(cx);
+    this.maybeReconcileNames();
+  }
+
+  maybeReconcileNames() {
+    const now = Date.now();
+    const due = this.namesDirty || (this.suspects && now - this.reviewedAt >= 5000) || now - this.reviewedAt >= 30000;
+    if (!due) return;
+    this.namesDirty = false;
+    this.reviewedAt = now;
     this.reconcileNames();
   }
 
+  // One check at a time and at most one every 2s: an untitled session's signature moves with
+  // every terminal event, which would otherwise start Python on each.
   refreshJcode(cx) {
+    if (this.jcodeBusy) { this.jcodeAgain = true; return; }
     const addrs = agents().filter((a) => !a.address.includes("/") && isJcodeAgent(a)).map((a) => a.address);
     if (!addrs.length) {
       if (Object.keys(this.jcode).length) { this.jcode = {}; cx.notify(); }
@@ -89,12 +110,17 @@ export default class Agents extends View {
     }
     const live = new Set(addrs);
     for (const k of Object.keys(this.jcode)) if (!live.has(k)) delete this.jcode[k];
+    this.jcodeBusy = true;
     cx.spawn(async (cx) => {
+      const started = Date.now();
       try {
         const r = await exec("python3", [`${appHome()}/mods/jcode-agents/jcode-info.py`, ...addrs], { timeout: 10000 });
         const next = JSON.parse(r.stdout || "{}");
         if (JSON.stringify(next) !== JSON.stringify(this.jcode)) { this.jcode = next; cx.notify(); }
       } catch {}
+      await cx.sleep(Math.max(0, 2000 - (Date.now() - started)));
+      this.jcodeBusy = false;
+      if (this.jcodeAgain) { this.jcodeAgain = false; this.refreshJcode(cx); }
     });
   }
 
@@ -105,11 +131,12 @@ export default class Agents extends View {
     const board = shared("board") ?? null;
     const owners = shared(NAME_OWNER_KEY) ?? null;
     const hasBoardAliases = Boolean(board?.cards && Object.entries(board.cards).some(([k, c]) => k.startsWith("agent:") && c?.alias));
-    if (!owners && !hasBoardAliases && !list.some((a) => a.pane_name)) return;
+    if (!owners && !hasBoardAliases && !list.some((a) => a.pane_name)) { this.suspects = false; return; }
 
     const allTerms = terminals();
     const allPanes = panes();
     const res = reviewSessionNames({ agents: list, terminals: allTerms, panes: allPanes, board, nameOwners: owners });
+    this.suspects = res.suspects.length > 0;
     if (res.board !== board) setShared("board", res.board);
     if (res.nameOwners !== owners) setShared(NAME_OWNER_KEY, res.nameOwners);
     for (const p of res.clearPanes) run("pane.rename", { pane: p.pane, name: "" });
@@ -276,6 +303,10 @@ export default class Agents extends View {
     let list = agents();
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
+    if (!checking()) {
+      const sig = namesSignature({ agents: list, terminals: all, board: shared("board"), nameOwners: shared(NAME_OWNER_KEY) });
+      if (sig !== this.namesSig) { this.namesSig = sig; this.namesDirty = true; }
+    }
     const termByAddr = new Map(all.map((t) => [t.address, t]));
     this.migratePins(all);
     const shown = focused()?.agent;

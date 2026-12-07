@@ -22,6 +22,7 @@ import {
   outcomeMeta,
   readRunnerState,
   relativeTime,
+  runnerStateKey,
   runLaunchAgentCli,
   sendRunnerCommand,
   toggleAutomationEnabled,
@@ -71,9 +72,11 @@ export default class Automations extends View {
     this.refresh(cx);
     this.startWatch(cx);
     this.watchRules(cx);
+    // Rules have their own folder watch; this only catches the runner starting or stopping
+    // (its heartbeat) and keeps "in 5m" labels current, redrawing only when either changed.
     cx.timer.every(15_000, (cx) => {
       if (window()?.visible === false) return;
-      this.refresh(cx);
+      this.refreshState(cx);
     });
   }
 
@@ -92,9 +95,7 @@ export default class Automations extends View {
           this.watch = watchFolder(dataDir());
           const changed = await this.watch;
           if (!changed.length) break;
-          this.state = await readRunnerState();
-          this.loading = false;
-          cx.notify();
+          this.setState(await readRunnerState(), cx);
         } catch {
           await cx.sleep(3000);
         }
@@ -103,12 +104,25 @@ export default class Automations extends View {
   }
 
   refresh(cx) {
-    cx.spawn(async (cx) => {
-      this.state = await readRunnerState();
-      this.loading = false;
-      cx.notify();
-    });
+    this.refreshState(cx, true);
     this.refreshRules(cx);
+  }
+
+  refreshState(cx, force = false) {
+    cx.spawn(async (cx) => this.setState(await readRunnerState(), cx, force));
+  }
+
+  // Every redraw of a mod redraws the whole window: skip it when the runner shows the same,
+  // except once a minute for the relative times.
+  setState(state, cx, force = false) {
+    const key = runnerStateKey(state);
+    const stale = Date.now() - (this.drawnAt ?? 0) >= 60_000;
+    this.state = state;
+    if (!force && !this.loading && key === this.stateKey && !stale) return;
+    this.stateKey = key;
+    this.drawnAt = Date.now();
+    this.loading = false;
+    cx.notify();
   }
 
   watchRules(cx) {

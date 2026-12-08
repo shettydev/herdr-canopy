@@ -31,6 +31,19 @@ describe("canopy-status usage: claude /usage", () => {
     });
   });
 
+  it("skips the progress segments newer Claude Code prints before the reset", () => {
+    // Claude Code later added "· 45m of 5h ·" / "· day 2 of 7 ·" between the percent and the reset.
+    const u = parseClaudeUsage(json(`You are currently using your subscription to power your Claude Code usage
+
+Current session: 6% used · 45m of 5h · resets Dec 5 at 10:50am (UTC)
+Current week (all models): 25% used · day 2 of 7 · resets Dec 7 at 11am (UTC)`), NOW);
+    assert.deepEqual(u, {
+      five: { pct: 6, resets_at: Date.UTC(2026, 11, 5, 10, 50) },
+      seven: { pct: 25, resets_at: Date.UTC(2026, 11, 7, 11, 0) },
+      models: [],
+    });
+  });
+
   it("keeps a limit whose reset time is missing or unreadable", () => {
     const u = parseClaudeUsage(json("Current session: 3% used\nCurrent week (all models): 12.5% used · resets someday"), NOW);
     assert.deepEqual(u.five, { pct: 3, resets_at: null });

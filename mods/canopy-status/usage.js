@@ -47,7 +47,10 @@ export function parseReset(text, now = Date.now()) {
   return t < now - 2 * 86400000 ? Date.UTC(at.getUTCFullYear() + 1, month, day, hour, minute) : t;
 }
 
-const LIMIT = /^Current (session|week)(?:\s*\(([^)]+)\))?:\s*(\d+(?:\.\d+)?)%\s*used(?:\s*·\s*resets\s+(.+))?$/i;
+// "Current week (Fable): 43% used · day 2 of 7 · resets Dec 7, 9:59pm (UTC)": the
+// segments between the percent and the reset ("45m of 5h", "day 2 of 7") vary by version.
+const LIMIT = /^Current (session|week)(?:\s*\(([^)]+)\))?:\s*(\d+(?:\.\d+)?)%\s*used\b(.*)$/i;
+const RESETS = /·\s*resets\s+([^·]+)/i;
 
 /**
  * `claude -p /usage --output-format json` as the chip's numbers:
@@ -65,7 +68,8 @@ export function parseClaudeUsage(stdout, now = Date.now()) {
   for (const raw of text.split("\n")) {
     const m = LIMIT.exec(raw.trim());
     if (!m) continue;
-    const w = { pct: Number(m[3]), resets_at: m[4] ? parseReset(m[4], now) : null };
+    const reset = RESETS.exec(m[4])?.[1];
+    const w = { pct: Number(m[3]), resets_at: reset ? parseReset(reset.trim(), now) : null };
     if (m[1].toLowerCase() === "session") five ??= w;
     else if (!m[2] || /^all models$/i.test(m[2])) seven ??= w;
     else models.push({ name: m[2], ...w });

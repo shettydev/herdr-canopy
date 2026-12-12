@@ -43,6 +43,24 @@ export interface UiCommand {
   config?: Partial<RunnerConfig>;
 }
 
+let tempSeq = 0;
+
+/**
+ * Writes `file` by renaming a finished temp file over it, so readers never see half a file.
+ * Each write gets its own temp name: writes started in the same millisecond used to share one,
+ * and the second rename failed with ENOENT (at startup that killed the runner).
+ */
+async function writeAtomic(file: string, text: string): Promise<void> {
+  const tmp = `${file}.tmp.${process.pid}.${++tempSeq}`;
+  try {
+    await fs.writeFile(tmp, text, "utf8");
+    await fs.rename(tmp, file);
+  } catch (error) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
 export class AutomationStore {
   readonly dataDir: string;
   readonly runsFile: string;
@@ -57,6 +75,7 @@ export class AutomationStore {
   readonly logFile: string;
   readonly heartbeatFile: string;
   private lastSnapshot: string | null = null;
+  private snapshotWrites: Promise<unknown> = Promise.resolve();
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -109,11 +128,7 @@ export class AutomationStore {
         return {};
       }
     };
-    const writeMap = async (m: Record<string, unknown>) => {
-      const tmp = `${file}.tmp.${Date.now()}`;
-      await fs.writeFile(tmp, JSON.stringify(m, null, 2), "utf8");
-      await fs.rename(tmp, file);
-    };
+    const writeMap = (m: Record<string, unknown>) => writeAtomic(file, JSON.stringify(m, null, 2));
     return {
       async get<T = unknown>(key: string): Promise<T | null> {
         const m = await readMap();
@@ -143,9 +158,7 @@ export class AutomationStore {
   }
 
   async writeConfig(cfg: RunnerConfig): Promise<void> {
-    const tmp = `${this.configFile}.tmp.${Date.now()}`;
-    await fs.writeFile(tmp, JSON.stringify(cfg, null, 2) + "\n", "utf8");
-    await fs.rename(tmp, this.configFile);
+    await writeAtomic(this.configFile, JSON.stringify(cfg, null, 2) + "\n");
   }
 
   async readInboxState(): Promise<InboxState> {
@@ -161,9 +174,7 @@ export class AutomationStore {
   }
 
   async writeInboxState(st: InboxState): Promise<void> {
-    const tmp = `${this.inboxStateFile}.tmp.${Date.now()}`;
-    await fs.writeFile(tmp, JSON.stringify(st, null, 2) + "\n", "utf8");
-    await fs.rename(tmp, this.inboxStateFile);
+    await writeAtomic(this.inboxStateFile, JSON.stringify(st, null, 2) + "\n");
   }
 
   async appendRun(record: RunRecord): Promise<void> {
@@ -237,22 +248,24 @@ export class AutomationStore {
    * watch this folder and redraw Herdr's whole window on every write, so a heartbeat-only
    * rewrite every 10s cost three redraws and a Bots reload. Liveness goes to
    * `heartbeatFile` instead, which sits outside the watched folder.
+   *
+   * Writes run one at a time in call order, so an older snapshot never lands over a newer one.
    */
-  async writeSnapshot(snapshot: Record<string, unknown>): Promise<boolean> {
-    const { heartbeatAt: _beat, ...rest } = snapshot;
-    const key = JSON.stringify(rest);
-    if (key === this.lastSnapshot) return false;
-    const tmp = `${this.stateFile}.tmp.${Date.now()}`;
-    await fs.writeFile(tmp, JSON.stringify(snapshot, null, 2) + "\n", "utf8");
-    await fs.rename(tmp, this.stateFile);
-    this.lastSnapshot = key;
-    return true;
+  writeSnapshot(snapshot: Record<string, unknown>): Promise<boolean> {
+    const write = this.snapshotWrites.then(async () => {
+      const { heartbeatAt: _beat, ...rest } = snapshot;
+      const key = JSON.stringify(rest);
+      if (key === this.lastSnapshot) return false;
+      await writeAtomic(this.stateFile, JSON.stringify(snapshot, null, 2) + "\n");
+      this.lastSnapshot = key;
+      return true;
+    });
+    this.snapshotWrites = write.catch(() => {});
+    return write;
   }
 
   async writeHeartbeat(at: number = Date.now()): Promise<void> {
-    const tmp = `${this.heartbeatFile}.tmp.${process.pid}`;
-    await fs.writeFile(tmp, `${at}\n`, "utf8");
-    await fs.rename(tmp, this.heartbeatFile);
+    await writeAtomic(this.heartbeatFile, `${at}\n`);
   }
 
   async createRunDir(runId: string): Promise<string> {

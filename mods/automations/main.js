@@ -11,6 +11,7 @@ import {
   ICON,
   automationFiles,
   automationsDir,
+  changeInbox,
   countdown,
   dataDir,
   describeTriggers,
@@ -315,7 +316,7 @@ export default class Automations extends View {
 
   focusOrOpenResult(item, liveSet, cx) {
     if (item.runId && !item.read) {
-      sendRunnerCommand({ type: "mark-read", runId: item.runId }).catch(() => {});
+      changeInbox(item.runId, "read").catch(() => {});
     }
     if (item.terminal && liveSet.has(item.terminal)) {
       run("pane.focus", { terminal: item.terminal });
@@ -474,12 +475,7 @@ export default class Automations extends View {
                       item.archived ? "Restore to inbox" : "Archive",
                       false,
                       null,
-                      (_e, cx) =>
-                        this.doAsync(
-                          "archive",
-                          () => sendRunnerCommand({ type: item.archived ? "unarchive-inbox" : "archive-inbox", runId: item.runId }),
-                          cx,
-                        ),
+                      (_e, cx) => this.doAsync("archive", () => changeInbox(item.runId, item.archived ? "unarchive" : "archive"), cx),
                     ),
                   ),
               )

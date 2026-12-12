@@ -1,6 +1,7 @@
 import { appHome, home, layout, exec, run, readTextFile, focused, panes, spaces } from "herdr";
 import * as fs from "fs/promises";
 import { DAYS, readRecurringSchedule, WEEKDAYS } from "./schedule-form.js";
+import { withInboxState } from "./inbox-model.js";
 
 export const ICON = (name) => `mods/automations/icons/${name}.svg`;
 export const CHROME_ICON = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -39,18 +40,28 @@ export function heartbeatFile() {
   return `${appHome()}/data/automations-heartbeat`;
 }
 
+export function inboxStateFile() {
+  return `${dataDir()}/inbox-state.json`;
+}
+
 /**
- * The runner's snapshot with its freshest heartbeat. The runner rewrites state.json only when
- * something in it changes and keeps its liveness in `heartbeatFile()`.
+ * The runner's snapshot with its freshest heartbeat and inbox flags. The runner rewrites
+ * state.json only when something in it changes and keeps its liveness in `heartbeatFile()`;
+ * the sidebar writes the inbox flags itself, so they can be newer than the snapshot.
  */
 export async function readRunnerState() {
   try {
-    const [raw, beat] = await Promise.all([
+    const [raw, beat, inboxRaw] = await Promise.all([
       readTextFile(`${dataDir()}/state.json`),
       readTextFile(heartbeatFile()).catch(() => null),
+      readTextFile(inboxStateFile()).catch(() => null),
     ]);
     if (!raw) return null;
-    const state = JSON.parse(raw);
+    let inbox = null;
+    try {
+      inbox = inboxRaw ? JSON.parse(inboxRaw) : null;
+    } catch {}
+    const state = withInboxState(JSON.parse(raw), inbox);
     const at = Number(beat);
     if (state && Number.isFinite(at) && at > (state.heartbeatAt ?? 0)) state.heartbeatAt = at;
     return state;
@@ -81,6 +92,13 @@ export async function sendRunnerCommand(cmd) {
     line,
   ]);
   if (result.code !== 0) throw new Error(result.stderr?.trim() || "Could not send the runner command.");
+}
+
+/** Marks a run "read", or archives ("archive") or restores ("unarchive") it, without the runner. */
+export async function changeInbox(runId, change) {
+  const script = `${appHome()}/mods/automations/inbox-storage.js`;
+  const result = await exec(await bunCommand(), ["run", script, inboxStateFile(), runId, change]);
+  if (result.code !== 0) throw new Error(result.stderr?.trim() || "Could not update the inbox.");
 }
 
 export async function toggleAutomationEnabled(file, nextEnabled) {

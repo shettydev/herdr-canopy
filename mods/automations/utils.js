@@ -1,4 +1,4 @@
-import { appHome, home, layout, exec, run, readTextFile, focused } from "herdr";
+import { appHome, home, layout, exec, run, readTextFile, focused, panes, spaces } from "herdr";
 import * as fs from "fs/promises";
 import { DAYS, readRecurringSchedule, WEEKDAYS } from "./schedule-form.js";
 
@@ -181,6 +181,32 @@ export async function runLaunchAgentCli(action) {
   } catch {
     return { ok: r.code === 0, error: r.stderr || r.stdout };
   }
+}
+
+/**
+ * Where a run lives, in the names the person sees: "core › 8". Looks up the run's tab by id,
+ * else by the pane holding its terminal (the tab may have moved). Null when neither is open.
+ */
+export function runLocation(run) {
+  if (!run) return null;
+  const all = spaces() ?? [];
+  let tabId = run.tab;
+  if (run.terminal) {
+    const pane = (panes() ?? []).find((p) => p.terminal === run.terminal);
+    if (pane?.tab) tabId = pane.tab;
+  }
+  for (const space of all) {
+    const tab = (space.tabs ?? []).find((t) => t.id === tabId);
+    if (tab) return { space: space.name, tab: tab.name, label: `${space.name} › ${tab.name}` };
+  }
+  const space = run.space ? all.find((s) => s.id === run.space) : null;
+  return space ? { space: space.name, tab: null, label: space.name } : null;
+}
+
+/** A folder for a one-line label: "~/projects/gamersberg-core" → "gamersberg-core". */
+export function shortFolder(dir) {
+  if (!dir) return "";
+  return String(dir).replace(/\/+$/, "").split("/").pop() || dir;
 }
 
 export function relativeTime(ms) {

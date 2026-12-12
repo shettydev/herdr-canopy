@@ -233,7 +233,10 @@ class AutomationRunner {
     this.nextFireAt.clear();
   }
 
-  private createContext(automation: AutomationDef, extra?: { runId?: string; runDir?: string }): ModuleContext {
+  private createContext(
+    automation: AutomationDef,
+    extra?: { runId?: string; runDir?: string; reportLaunched?: ModuleContext["reportLaunched"] },
+  ): ModuleContext {
     return {
       appHome: APP_HOME,
       coreHome: CORE_HOME,
@@ -246,6 +249,7 @@ class AutomationRunner {
       log: this.store.createLogger(`auto:${automation.id}`),
       state: this.store.createStateStorage(`auto-${automation.id}`),
       subscribeHcEvents: (fn) => this.hcBus.subscribe(fn),
+      reportLaunched: extra?.reportLaunched,
       getNextFireReporter: (cb) => {
         cb((ts) => {
           const prev = this.nextFireAt.get(automation.id) ?? null;
@@ -260,7 +264,9 @@ class AutomationRunner {
 
   async reloadAutomations(): Promise<void> {
     this.stopAllTriggers();
-    this.automations.clear();
+    // Build the new set aside and swap it in at the end: a snapshot written mid-reload must
+    // never see an empty list, or the UI loses every rule (and the runs inside them).
+    const next = new Map<string, AutomationDef>();
     this.config = await this.store.readConfig();
 
     let entries: fsSync.Dirent[] = [];
@@ -276,11 +282,12 @@ class AutomationRunner {
       try {
         const [content, stat] = await Promise.all([fs.readFile(file, "utf8"), fs.stat(file)]);
         const def = parseAutomationMarkdown(id, file, content, stat.mtimeMs);
-        this.automations.set(id, def);
+        next.set(id, def);
       } catch (err) {
         this.log.warn("Failed reading automation file", { file, error: String(err) });
       }
     }
+    this.automations = next;
 
     if (!this.config.paused) {
       for (const def of this.automations.values()) {
@@ -478,7 +485,19 @@ class AutomationRunner {
     await fs.writeFile(path.join(runDir, "meta.json"), JSON.stringify({ record, event }, null, 2), "utf8");
     await this.writeStateSnapshot();
 
-    const ctx = this.createContext(def, { runId, runDir });
+    const ctx = this.createContext(def, {
+      runId,
+      runDir,
+      reportLaunched: (where) => {
+        if (!this.activeRuns.has(runId)) return;
+        record.terminal = where.terminal ?? record.terminal ?? null;
+        record.space = where.space ?? record.space ?? null;
+        record.tab = where.tab ?? record.tab ?? null;
+        this.store.appendRun(record).catch(() => {});
+        this.upsertRunCache(record);
+        this.writeStateSnapshot().catch(() => {});
+      },
+    });
 
     try {
       const handle = await actionMod.run(ctx, def.action.cfg, event);
@@ -712,6 +731,8 @@ class AutomationRunner {
       summary: r.outcome!.summary,
       finishedAt: r.finishedAt ?? r.startedAt,
       terminal: r.terminal ?? null,
+      space: r.space ?? null,
+      tab: r.tab ?? null,
       resultPath: r.resultPath ?? null,
       worktreePath: r.worktreePath ?? null,
       branch: r.branch ?? null,

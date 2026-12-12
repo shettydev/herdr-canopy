@@ -146,6 +146,9 @@ export interface ModuleContext {
   state: StateStorage;
   subscribeHcEvents: (listener: (ev: HcEventMessage) => void) => () => void;
   getNextFireReporter: (fn: (ts: number | null) => void) => void;
+  /** Actions call this once the run's terminal exists, before their handle resolves, so the
+   *  UI can show where a run is while its agent is still starting up. */
+  reportLaunched?: (where: { terminal?: string | null; space?: string | null; tab?: string | null }) => void;
 }
 
 export interface TriggerModule {

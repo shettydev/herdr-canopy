@@ -638,6 +638,8 @@ const botAction: ActionModule = {
       };
     }
 
+    ctx.reportLaunched?.({ terminal: address, space: spaceId, tab: tabId });
+
     if (agent) {
       await ctx.hc(["wait", address, "--timeout", "20"], { timeout: 25_000 }).catch(() => {});
       const sent = await ctx.hc(["send", address, prompt], { timeout: 30_000 });

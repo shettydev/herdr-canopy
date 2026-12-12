@@ -22,11 +22,16 @@ import {
   outcomeMeta,
   readRunnerState,
   relativeTime,
+  runLocation,
   runnerStateKey,
   runLaunchAgentCli,
   sendRunnerCommand,
+  shortFolder,
   toggleAutomationEnabled,
 } from "./utils.js";
+
+// How long a "Run now" click shows as starting before the runner reports the run.
+const PENDING_RUN_MS = 20_000;
 
 export default class Automations extends View {
   init(_props, cx) {
@@ -62,6 +67,8 @@ export default class Automations extends View {
     this.inboxFolded = false;
     this.busyAction = null;
     this.watch = null;
+    // automation id → when Run now was clicked, until the runner lists the run.
+    this.pendingRuns = new Map();
 
     if (checking()) {
       this.loading = false;
@@ -76,6 +83,7 @@ export default class Automations extends View {
     // (its heartbeat) and keeps "in 5m" labels current, redrawing only when either changed.
     cx.timer.every(15_000, (cx) => {
       if (window()?.visible === false) return;
+      if (this.prunePendingRuns(this.state?.running ?? [])) cx.notify();
       this.refreshState(cx);
     });
   }
@@ -177,6 +185,132 @@ export default class Automations extends View {
         cx.notify();
       }
     });
+  }
+
+  /** Drops pending "Run now" clicks the runner has picked up or that timed out; true if any went. */
+  prunePendingRuns(running) {
+    let changed = false;
+    for (const [id, at] of this.pendingRuns) {
+      const picked = running.some((r) => r.automationId === id && r.startedAt >= at - 5_000);
+      if (picked || Date.now() - at > PENDING_RUN_MS) {
+        this.pendingRuns.delete(id);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  startRun(auto, cx) {
+    this.pendingRuns.set(auto.id, Date.now());
+    this.doAsync("run-now", () => sendRunnerCommand({ type: "run-now", automationId: auto.id }), cx);
+  }
+
+  /** Brings a running run's tab forward: its terminal's pane, else its tab, else says why not. */
+  focusRun(r, liveSet, name) {
+    if (r.terminal && liveSet.has(r.terminal)) {
+      run("pane.focus", { terminal: r.terminal });
+      return;
+    }
+    if (r.tab && runLocation(r)) {
+      if (r.space) run("space.select", { id: r.space });
+      run("tab.select", { id: r.tab });
+      return;
+    }
+    notify({
+      title: name || r.automationName || "Automation",
+      body: r.terminal ? "Its tab is closed. The run keeps going in the background." : "Still starting: its tab opens in a moment.",
+      level: "info",
+      timeout: 3000,
+    });
+  }
+
+  /** "core › 8 · gamersberg-core", or what is happening when there is no tab yet. */
+  describeRunWhere(r, liveSet) {
+    const where = runLocation(r);
+    const folder = shortFolder(r.worktreePath || r.cwd);
+    const head = !r.terminal
+      ? "Starting agent…"
+      : where
+        ? where.label
+        : liveSet.has(r.terminal)
+          ? `Terminal ${r.terminal}`
+          : "Tab closed";
+    return [head, folder, r.branch].filter(Boolean).join(" · ");
+  }
+
+  renderRunningNow(activeRuns, pending, automations, t, liveSet) {
+    const nameOf = (id) => automations.find((a) => a.id === id)?.name ?? id;
+    return v_flex()
+      .flex_none()
+      .gap(3)
+      .pb(6)
+      .child(
+        h_flex()
+          .h(24)
+          .px(8)
+          .gap(6)
+          .items_center()
+          .text_size(11)
+          .font_medium()
+          .text_color(t.working)
+          .child("Running now")
+          .child(div().text_color(t.dim).child(String(activeRuns.length + pending.length))),
+      )
+      .children(
+        activeRuns.map((r) => {
+          const kind = r.manual ? "Manual" : r.trigger === "schedule" ? "Scheduled" : r.trigger === "agent" ? "Relay" : r.trigger;
+          return v_flex()
+            .id(`running-${r.id}`)
+            .px(8)
+            .py(6)
+            .gap(2)
+            .rounded(8)
+            .cursor_pointer()
+            .bg(t.working + "14")
+            .border_1()
+            .border_color(t.working + "55")
+            .hover((s) => s.bg(t.hover))
+            .tooltip("Go to this run's tab")
+            .on_click(() => this.focusRun(r, liveSet))
+            .child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .child(svg(CHROME_ICON("spinner")).size(11).flex_none().text_color(t.working).spin(900))
+                .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(r.automationName))
+                .child(div().flex_none().text_size(10.5).text_color(t.dim).child(relativeTime(r.startedAt)))
+                .child(this.iconBtn(`running-go-${r.id}`, CHROME_ICON("terminal"), "Go to tab", false, null, () => this.focusRun(r, liveSet)))
+                .child(this.iconBtn(`running-stop-${r.id}`, ICON("stop"), "Stop run", false, null, (_e, cx) =>
+                  this.doAsync("stop", () => sendRunnerCommand({ type: "kill-run", runId: r.id }), cx),
+                )),
+            )
+            .child(
+              h_flex()
+                .pl(17)
+                .gap(5)
+                .items_center()
+                .text_size(10.5)
+                .child(div().flex_1().min_w(0).truncate().text_color(r.terminal ? t.muted : t.working).child(this.describeRunWhere(r, liveSet)))
+                .when(Boolean(kind), (el) => el.child(div().flex_none().text_color(t.dim).child(kind))),
+            );
+        }),
+      )
+      .children(
+        pending.map((id) =>
+          h_flex()
+            .id(`running-pending-${id}`)
+            .px(8)
+            .py(6)
+            .gap(6)
+            .rounded(8)
+            .items_center()
+            .border_1()
+            .border_color(t.border)
+            .child(svg(CHROME_ICON("spinner")).size(11).flex_none().text_color(t.dim).spin(900))
+            .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(nameOf(id)))
+            .child(div().flex_none().text_size(10.5).text_color(t.dim).child("Queued…")),
+        ),
+      );
   }
 
   focusOrOpenResult(item, liveSet, cx) {
@@ -301,6 +435,7 @@ export default class Automations extends View {
           shown.map((item) => {
             const meta = outcomeMeta(t, item.status);
             const live = Boolean(item.terminal && liveSet.has(item.terminal));
+            const where = live ? runLocation(item) : null;
             return v_flex()
               .id(`inbox-${item.runId}`)
               .px(8)
@@ -362,7 +497,7 @@ export default class Automations extends View {
                     .items_center()
                     .text_size(10)
                     .text_color(t.dim)
-                    .when(live, (s) => s.child(div().text_color(t.accent).child("● Live tab")))
+                    .when(live, (s) => s.child(div().flex_none().text_color(t.accent).child(`● ${where?.label ?? "Live tab"}`)))
                     .when(Boolean(item.branch), (s) => s.child(div().truncate().child(item.branch))),
                 ),
               );
@@ -371,8 +506,8 @@ export default class Automations extends View {
       );
   }
 
-  renderAutomationRow(auto, t, liveSet, alive, cx) {
-    const running = auto.runningRun;
+  renderAutomationRow(auto, runs, pending, t, liveSet, alive, cx) {
+    const running = runs[0] ?? null;
     const isExpanded = this.expanded.has(auto.id);
     const lastStatus = auto.lastRun?.outcome?.status ?? null;
     const lastMeta = outcomeMeta(t, lastStatus);
@@ -381,11 +516,13 @@ export default class Automations extends View {
     const subline = auto.parseError
       ? `Parse error: ${auto.parseError}`
       : running
-        ? `Running · ${relativeTime(running.startedAt)}`
-        : [auto.enabled ? null : "Disabled", triggerSummary, nextText].filter(Boolean).join(" · ");
+        ? `${runs.length > 1 ? `${runs.length} running` : "Running"} ${relativeTime(running.startedAt)} · ${this.describeRunWhere(running, liveSet)}`
+        : pending
+          ? "Starting…"
+          : [auto.enabled ? null : "Disabled", triggerSummary, nextText].filter(Boolean).join(" · ");
 
-    const statusGlyph = running
-      ? svg(CHROME_ICON("spinner")).size(12).flex_none().text_color(t.working).spin(900)
+    const statusGlyph = running || pending
+      ? svg(CHROME_ICON("spinner")).size(12).flex_none().text_color(running ? t.working : t.dim).spin(900)
       : auto.parseError
         ? div().size(7).rounded_full().flex_none().bg(t.blocked)
         : lastStatus === "nothing" || !lastStatus
@@ -408,10 +545,6 @@ export default class Automations extends View {
           .when(!running && isExpanded, (el) => el.bg(t.surface))
           .hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => {
-            if (running?.terminal && liveSet.has(running.terminal)) {
-              run("pane.focus", { terminal: running.terminal });
-              return;
-            }
             if (this.expanded.has(auto.id)) this.expanded.delete(auto.id);
             else this.expanded.add(auto.id);
             cx.notify();
@@ -423,7 +556,7 @@ export default class Automations extends View {
               .flex()
               .items_center()
               .justify_center()
-              .tooltip(running ? "Running — click to focus tab" : lastStatus ? `Last run: ${lastMeta.label}` : "No runs yet")
+              .tooltip(running ? `Running in ${this.describeRunWhere(running, liveSet)}` : pending ? "Starting…" : lastStatus ? `Last run: ${lastMeta.label}` : "No runs yet")
               .child(statusGlyph),
           )
           .child(
@@ -447,14 +580,19 @@ export default class Automations extends View {
                   .child(subline),
               ),
           )
+          .when(Boolean(running), (el) => el.child(
+            this.iconBtn(`auto-go-${auto.id}`, CHROME_ICON("terminal"), "Go to the run's tab", false, null, () =>
+              this.focusRun(running, liveSet, auto.name),
+            ),
+          ))
           .when(alive, (el) => el.child(
             running
-              ? this.iconBtn(`auto-stop-${auto.id}`, ICON("stop"), "Stop run", true, t.blocked, (_e, cx) =>
+              ? this.iconBtn(`auto-stop-${auto.id}`, ICON("stop"), runs.length > 1 ? "Stop latest run" : "Stop run", true, t.blocked, (_e, cx) =>
                   this.doAsync("stop", () => sendRunnerCommand({ type: "kill-run", runId: running.id }), cx),
                 )
-              : this.iconBtn(`auto-run-${auto.id}`, ICON("play"), "Run now", false, null, (_e, cx) =>
-                  this.doAsync("run-now", () => sendRunnerCommand({ type: "run-now", automationId: auto.id }), cx),
-                ),
+              : this.iconBtn(`auto-run-${auto.id}`, ICON("play"), pending ? "Starting…" : "Run now", Boolean(pending), null, (_e, cx) => {
+                  if (!pending) this.startRun(auto, cx);
+                }),
           ))
           .child(this.iconBtn(`auto-edit-icon-${auto.id}`, CHROME_ICON("square-pen"), "Edit automation", false, null, () =>
             openAutomationForm(auto.file, auto.name),
@@ -485,11 +623,14 @@ export default class Automations extends View {
               .child(div().size(9).rounded_full().bg(auto.enabled ? t.accent_foreground : t.muted)),
           ),
       )
-      .when(isExpanded, (el) => el.child(this.renderAutomationDetails(auto, t, liveSet, alive, cx)));
+      .when(isExpanded, (el) => el.child(this.renderAutomationDetails(auto, runs, pending, t, liveSet, alive, cx)));
   }
 
-  renderAutomationDetails(auto, t, liveSet, alive, cx) {
-    const runs = (auto.recentRuns ?? []).slice(0, 5);
+  renderAutomationDetails(auto, runs, pending, t, liveSet, alive, cx) {
+    // Live runs first, from the runner's own list, so they show even if the rule's history lags.
+    const activeIds = new Set(runs.map((r) => r.id));
+    const history = [...runs, ...(auto.recentRuns ?? []).filter((r) => !activeIds.has(r.id) && r.state !== "running")].slice(0, 5);
+    const running = runs[0] ?? null;
     const agentName = auto.action?.cfg?.agent?.name;
     const botName = auto.action?.cfg?.bot;
     const wt = auto.target?.worktree;
@@ -529,6 +670,22 @@ export default class Automations extends View {
               .child(svg(CHROME_ICON("square-pen")).size(11))
               .child("Edit rule"),
           )
+          .when(Boolean(running), (el) => el.child(
+            h_flex()
+              .id(`auto-go2-${auto.id}`)
+              .h(22)
+              .px(7)
+              .gap(5)
+              .rounded(5)
+              .bg(t.working + "24")
+              .text_size(11)
+              .text_color(t.foreground)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click(() => this.focusRun(running, liveSet, auto.name))
+              .child(svg(CHROME_ICON("terminal")).size(11))
+              .child("Go to run"),
+          ))
           .when(alive, (el) => el.child(
             h_flex()
               .id(`auto-run2-${auto.id}`)
@@ -538,14 +695,14 @@ export default class Automations extends View {
               .rounded(5)
               .bg(t.raised)
               .text_size(11)
-              .text_color(t.foreground)
-              .cursor_pointer()
-              .hover((s) => s.bg(t.hover))
-              .on_click((_e, cx) =>
-                this.doAsync("run-now", () => sendRunnerCommand({ type: "run-now", automationId: auto.id }), cx),
-              )
+              .text_color(pending ? t.dim : t.foreground)
+              .when(!pending, (s) => s.cursor_pointer().hover((s) => s.bg(t.hover)))
+              .tooltip(running ? "Starts a second run alongside the one already going" : "Run this automation now")
+              .on_click((_e, cx) => {
+                if (!pending) this.startRun(auto, cx);
+              })
               .child(svg(ICON("play")).size(10))
-              .child("Run now"),
+              .child(pending ? "Starting…" : running ? "Run again" : "Run now"),
           )),
       )
       .child(
@@ -562,10 +719,10 @@ export default class Automations extends View {
         v_flex()
           .gap(2)
           .child(div().text_size(10.5).font_medium().text_color(t.muted).child("Recent runs"))
-          .when(runs.length === 0, (s) => s.child(div().text_size(11).text_color(t.dim).child("No runs yet")))
-          .when(runs.length > 0, (s) =>
+          .when(history.length === 0, (s) => s.child(div().text_size(11).text_color(t.dim).child("No runs yet")))
+          .when(history.length > 0, (s) =>
             s.children(
-              runs.map((r) => {
+              history.map((r) => {
                 const st = r.state === "running" ? null : outcomeMeta(t, r.outcome?.status);
                 const dur = r.finishedAt && r.startedAt ? formatDuration(r.finishedAt - r.startedAt) : "";
                 const live = Boolean(r.terminal && liveSet.has(r.terminal));
@@ -579,7 +736,11 @@ export default class Automations extends View {
                   .items_center()
                   .cursor_pointer()
                   .hover((s) => s.bg(t.hover))
-                  .on_click((_e, cx) =>
+                  .on_click((_e, cx) => {
+                    if (r.state === "running") {
+                      this.focusRun(r, liveSet, auto.name);
+                      return;
+                    }
                     this.focusOrOpenResult(
                       {
                         runId: r.id,
@@ -591,8 +752,8 @@ export default class Automations extends View {
                       },
                       liveSet,
                       cx,
-                    ),
-                  )
+                    );
+                  })
                   .child(
                     r.state === "running"
                       ? svg(CHROME_ICON("spinner")).size(10).flex_none().text_color(t.working).spin(900)
@@ -604,10 +765,10 @@ export default class Automations extends View {
                       .min_w(0)
                       .truncate()
                       .text_size(11)
-                      .text_color(t.foreground)
-                      .child(r.state === "running" ? "Running…" : r.outcome?.summary || st.label),
+                      .text_color(r.state === "running" ? t.working : t.foreground)
+                      .child(r.state === "running" ? `Running · ${this.describeRunWhere(r, liveSet)}` : r.outcome?.summary || st.label),
                   )
-                  .when(live, (el) => el.child(div().text_size(9.5).text_color(t.accent).child("tab")))
+                  .when(live && r.state !== "running", (el) => el.child(div().flex_none().text_size(9.5).text_color(t.accent).child(runLocation(r)?.label ?? "tab")))
                   .child(div().flex_none().text_size(10).text_color(t.dim).child(dur || relativeTime(r.startedAt)))
                   .when(Boolean(canDelete), (el) => el.child(this.iconBtn(
                     `run-delete-${r.id}`, ICON("trash"), `Delete run: ${r.outcome?.summary || st.label}`,
@@ -721,7 +882,14 @@ export default class Automations extends View {
       ...rule,
       ...(!alive ? { runningRun: null, nextFireAt: null } : {}),
     }));
-    const runningCount = (this.state?.running ?? []).length;
+    // The runner's own list of live runs is the one source of truth for "what is running":
+    // a stopped runner runs nothing, whatever its last state file says.
+    const activeRuns = alive ? [...(this.state?.running ?? [])].sort((a, b) => b.startedAt - a.startedAt) : [];
+    const runsByAuto = new Map();
+    for (const r of activeRuns) runsByAuto.set(r.automationId, [...(runsByAuto.get(r.automationId) ?? []), r]);
+    this.prunePendingRuns(activeRuns);
+    const pendingIds = alive ? [...this.pendingRuns.keys()].filter((id) => !runsByAuto.has(id)) : [];
+    const runningCount = activeRuns.length;
     const unreadCount = (this.state?.inbox ?? []).filter((i) => !i.archived && !i.read).length;
 
     if (collapsed) {
@@ -875,6 +1043,9 @@ export default class Automations extends View {
           )
           .when(!this.loading && !this.loadingRules, (el) =>
             el
+              .when(activeRuns.length > 0 || pendingIds.length > 0, (s) =>
+                s.child(this.renderRunningNow(activeRuns, pendingIds, automations, t, liveSet)),
+              )
               .child(this.renderInbox(t, liveSet, cx))
               .child(
                 h_flex()
@@ -933,7 +1104,9 @@ export default class Automations extends View {
                 ),
               )
               .when(automations.length > 0, (s) =>
-                s.children(automations.map((auto) => this.renderAutomationRow(auto, t, liveSet, alive, cx))),
+                s.children(automations.map((auto) => this.renderAutomationRow(
+                  auto, runsByAuto.get(auto.id) ?? [], pendingIds.includes(auto.id), t, liveSet, alive, cx,
+                ))),
               ),
           ),
       );
